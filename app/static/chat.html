@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html lang="hr" class="h-full">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Korado AI</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
+    <link rel="stylesheet" href="/style.css">
+</head>
+<body class="h-full bg-white text-gray-900">
+<div class="page-shell">
+
+    <!-- Sidebar -->
+    <div id="sidebar" class="sidebar">
+        <div style="padding:12px 12px 8px;">
+            <button onclick="clearConversation()" class="new-chat-btn">
+                <i class="fas fa-plus" style="font-size:0.75rem;"></i>
+                <span>Novi razgovor</span>
+                <i class="fas fa-edit" style="font-size:0.75rem;opacity:0.5;margin-left:auto;"></i>
+            </button>
+        </div>
+
+        <nav style="flex:1;padding:4px 12px;display:flex;flex-direction:column;gap:2px;overflow-y:auto;">
+            <a href="/chat.html" class="sidebar-link active">
+                <i class="fas fa-comment-dots w-4"></i>
+                <span>Chat</span>
+            </a>
+            <a href="/ingest.html" class="sidebar-link">
+                <i class="fas fa-upload w-4"></i>
+                <span>Content Studio</span>
+            </a>
+            <a href="/admin.html" class="sidebar-link">
+                <i class="fas fa-chart-line w-4"></i>
+                <span>Admin</span>
+            </a>
+        </nav>
+
+        <div style="padding:12px;border-top:1px solid rgba(255,255,255,0.08);">
+            <div class="sidebar-link" style="gap:10px;">
+                <div style="position:relative;flex-shrink:0;">
+                    <div style="width:32px;height:32px;border-radius:50%;background:linear-gradient(135deg,#7c3aed,#2563eb);display:flex;align-items:center;justify-content:center;">
+                        <i class="fas fa-brain" style="color:#fff;font-size:0.7rem;"></i>
+                    </div>
+                    <div id="statusIndicator" style="position:absolute;bottom:-1px;right:-1px;width:10px;height:10px;border-radius:50%;background:#22c55e;border:2px solid #202123;"></div>
+                </div>
+                <div style="flex:1;min-width:0;">
+                    <p style="font-size:0.875rem;font-weight:500;margin:0;color:#fff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">Korado AI</p>
+                    <p id="statusText" style="font-size:0.75rem;margin:0;opacity:0.45;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">Online</p>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Main -->
+    <div style="flex:1;min-width:0;display:flex;flex-direction:column;background:#fff;overflow:hidden;">
+
+        <!-- Messages -->
+        <div id="chatContainer" class="flex-1 overflow-y-auto">
+            <!-- Welcome -->
+            <div id="welcomeScreen" class="flex flex-col items-center justify-center h-full px-4 py-12">
+                <div class="w-16 h-16 rounded-2xl bg-gradient-to-br from-violet-500 to-blue-600 flex items-center justify-center mb-5 shadow-lg">
+                    <i class="fas fa-brain text-white text-2xl"></i>
+                </div>
+                <h1 class="text-3xl font-semibold text-gray-900 mb-2">Korado AI</h1>
+                <p class="text-gray-500 mb-10 text-center max-w-sm">Postavljajte pitanja o Koradovim podcast epizodama i saznajte što misli o raznim temama.</p>
+
+                <div class="grid grid-cols-2 gap-3 w-full max-w-lg">
+                    <button onclick="askSample('Što Korado misli o poduzetništvu?')" class="starter-card text-left p-4 rounded-xl border text-sm">
+                        <p class="font-medium text-gray-800 mb-1">Poduzetništvo</p>
+                        <p class="text-gray-500 text-xs">Što Korado misli o pokretanju biznisa?</p>
+                    </button>
+                    <button onclick="askSample('Koje knjige preporučuje Korado?')" class="starter-card text-left p-4 rounded-xl border text-sm">
+                        <p class="font-medium text-gray-800 mb-1">Preporuke knjiga</p>
+                        <p class="text-gray-500 text-xs">Što Korado čita i preporučuje?</p>
+                    </button>
+                    <button onclick="askSample('Koje su Koradove životne lekcije?')" class="starter-card text-left p-4 rounded-xl border text-sm">
+                        <p class="font-medium text-gray-800 mb-1">Životne lekcije</p>
+                        <p class="text-gray-500 text-xs">Što je Korado naučio kroz iskustvo?</p>
+                    </button>
+                    <button onclick="askSample('Sumiraj najvažnije epizode')" class="starter-card text-left p-4 rounded-xl border text-sm">
+                        <p class="font-medium text-gray-800 mb-1">Sažetak epizoda</p>
+                        <p class="text-gray-500 text-xs">Pregled svega što je Korado rekao</p>
+                    </button>
+                </div>
+            </div>
+        </div>
+
+        <!-- Input bar -->
+        <div class="input-bar px-4 py-4">
+            <div class="max-w-2xl mx-auto">
+                <div class="input-wrap relative flex items-end rounded-2xl border shadow-sm px-4 py-3 gap-3">
+                    <textarea
+                        id="questionInput"
+                        rows="1"
+                        placeholder="Pišite poruku Koradu..."
+                        class="flex-1 resize-none bg-transparent focus:outline-none text-gray-900 placeholder-gray-400 text-sm leading-6 max-h-36 overflow-y-auto"
+                    ></textarea>
+                    <button
+                        id="sendButton"
+                        onclick="sendQuestion()"
+                        class="send-btn flex-shrink-0 w-8 h-8 rounded-full flex items-center justify-center transition-all"
+                    >
+                        <i class="fas fa-arrow-up text-white text-xs"></i>
+                    </button>
+                </div>
+                <p class="text-center text-xs text-gray-400 mt-2">Korado AI može griješiti. Provjeri važne informacije.</p>
+            </div>
+        </div>
+
+    </div>
+</div>
+<script src="/app.js"></script>
+</body>
+</html>

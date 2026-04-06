@@ -1,0 +1,367 @@
+<!DOCTYPE html>
+<html lang="hr" class="h-full">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Admin — Korado AI</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
+    <link rel="stylesheet" href="/style.css">
+</head>
+<body class="h-full">
+<div class="page-shell">
+
+    <!-- Sidebar -->
+    <div class="sidebar">
+        <div style="padding: 12px 12px 8px;">
+            <div style="display:flex;align-items:center;gap:10px;padding:10px 12px;">
+                <div style="width:32px;height:32px;border-radius:8px;background:linear-gradient(135deg,#7c3aed,#2563eb);display:flex;align-items:center;justify-content:center;flex-shrink:0;">
+                    <i class="fas fa-brain" style="color:#fff;font-size:0.875rem;"></i>
+                </div>
+                <div>
+                    <p style="font-size:0.9375rem;font-weight:600;margin:0;color:#fff;">Korado AI</p>
+                    <p style="font-size:0.75rem;margin:0;opacity:0.45;">Podcast Knowledge</p>
+                </div>
+            </div>
+        </div>
+
+        <nav style="flex:1;padding:4px 12px;display:flex;flex-direction:column;gap:2px;">
+            <a href="/chat.html" class="sidebar-link">
+                <i class="fas fa-comment-dots w-4"></i>
+                <span>Chat</span>
+            </a>
+            <a href="/ingest.html" class="sidebar-link">
+                <i class="fas fa-upload w-4"></i>
+                <span>Content Studio</span>
+            </a>
+            <a href="/admin.html" class="sidebar-link active">
+                <i class="fas fa-chart-line w-4"></i>
+                <span>Admin</span>
+            </a>
+        </nav>
+
+        <div style="padding:12px;border-top:1px solid rgba(255,255,255,0.08);">
+            <div class="sidebar-link" style="gap:10px;">
+                <div style="position:relative;flex-shrink:0;">
+                    <div style="width:32px;height:32px;border-radius:50%;background:linear-gradient(135deg,#7c3aed,#2563eb);display:flex;align-items:center;justify-content:center;">
+                        <i class="fas fa-brain" style="color:#fff;font-size:0.7rem;"></i>
+                    </div>
+                    <div id="statusIndicator" style="position:absolute;bottom:-1px;right:-1px;width:10px;height:10px;border-radius:50%;background:#22c55e;border:2px solid #202123;"></div>
+                </div>
+                <div style="flex:1;min-width:0;">
+                    <p style="font-size:0.875rem;font-weight:500;margin:0;color:#fff;">Korado AI</p>
+                    <p id="statusText" style="font-size:0.75rem;margin:0;opacity:0.45;">Online</p>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Main -->
+    <div class="page-main">
+
+        <!-- Header -->
+        <div class="page-header">
+            <div class="page-header-left">
+                <h2>Admin Dashboard</h2>
+                <p>Monitoring sustava i statistike</p>
+            </div>
+            <button class="btn btn-ghost btn-sm" onclick="loadData()">
+                <i class="fas fa-sync-alt"></i> Osvježi
+            </button>
+        </div>
+
+        <!-- Body -->
+        <div class="page-body">
+            <div class="page-body-inner">
+
+                <!-- Stats -->
+                <div class="stats-grid">
+                    <div class="stat-card">
+                        <div>
+                            <div class="stat-card-value" id="statEpisodes">—</div>
+                            <div class="stat-card-label">Epizode</div>
+                        </div>
+                        <div class="stat-card-icon" style="background:#eff6ff;color:#2563eb;">
+                            <i class="fas fa-podcast"></i>
+                        </div>
+                    </div>
+                    <div class="stat-card">
+                        <div>
+                            <div class="stat-card-value" id="statSegments">—</div>
+                            <div class="stat-card-label">Segmenti</div>
+                        </div>
+                        <div class="stat-card-icon" style="background:#f0fdf4;color:#16a34a;">
+                            <i class="fas fa-align-left"></i>
+                        </div>
+                    </div>
+                    <div class="stat-card">
+                        <div>
+                            <div class="stat-card-value" id="statQA">—</div>
+                            <div class="stat-card-label">QA parovi</div>
+                        </div>
+                        <div class="stat-card-icon" style="background:#faf5ff;color:#7c3aed;">
+                            <i class="fas fa-question-circle"></i>
+                        </div>
+                    </div>
+                    <div class="stat-card">
+                        <div>
+                            <div class="stat-card-value" id="statDBSize">—</div>
+                            <div class="stat-card-label">Baza podataka</div>
+                        </div>
+                        <div class="stat-card-icon" style="background:#fff7ed;color:#ea580c;">
+                            <i class="fas fa-database"></i>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Actions -->
+                <div class="card">
+                    <div class="card-header">
+                        <div class="card-header-left">
+                            <h3>Akcije sustava</h3>
+                            <p>Upravljanje indeksom i keširanjem</p>
+                        </div>
+                    </div>
+                    <div class="card-body">
+                        <div class="action-grid">
+                            <button class="action-card" onclick="triggerReindex()">
+                                <div class="action-card-icon" style="background:#eff6ff;color:#2563eb;">
+                                    <i class="fas fa-layer-group"></i>
+                                </div>
+                                <div>
+                                    <h4>Reindex vektora</h4>
+                                    <p>Regenerira embedding indeks za QA parove</p>
+                                </div>
+                            </button>
+                            <button class="action-card" onclick="goToIngest()">
+                                <div class="action-card-icon" style="background:#ecfdf5;color:#059669;">
+                                    <i class="fas fa-upload"></i>
+                                </div>
+                                <div>
+                                    <h4>Content Studio</h4>
+                                    <p>Otvori stranicu za ingest novih epizoda</p>
+                                </div>
+                            </button>
+                            <button class="action-card" onclick="checkHealth()">
+                                <div class="action-card-icon" style="background:#faf5ff;color:#7c3aed;">
+                                    <i class="fas fa-heartbeat"></i>
+                                </div>
+                                <div>
+                                    <h4>Zdravlje sustava</h4>
+                                    <p>Provjeri status svih servisa</p>
+                                </div>
+                            </button>
+                        </div>
+
+                        <!-- Action result -->
+                        <div id="actionResult" style="display:none;margin-top:16px;"></div>
+                    </div>
+                </div>
+
+                <!-- Episodes table -->
+                <div class="card">
+                    <div class="card-header">
+                        <div class="card-header-left">
+                            <h3>Epizode</h3>
+                            <p>Sve obrađene podcast epizode</p>
+                        </div>
+                        <span id="episodeCount" class="badge badge-gray" style="display:none;"></span>
+                    </div>
+                    <div style="overflow-x:auto;">
+                        <table class="data-table">
+                            <thead>
+                                <tr>
+                                    <th>Naslov</th>
+                                    <th>Status</th>
+                                    <th>Trajanje</th>
+                                    <th>Segmenti</th>
+                                    <th>QA</th>
+                                    <th>Datum</th>
+                                </tr>
+                            </thead>
+                            <tbody id="episodesTable">
+                                <tr>
+                                    <td colspan="6">
+                                        <div style="padding:40px;text-align:center;">
+                                            <div class="spinner" style="margin:0 auto;"></div>
+                                        </div>
+                                    </td>
+                                </tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+
+            </div>
+        </div>
+    </div>
+</div>
+
+<script>
+// ── Data loading ────────────────────────────────────────────────────
+async function loadData() {
+    await Promise.all([loadDatabaseHealth(), loadEpisodes()]);
+}
+
+async function loadDatabaseHealth() {
+    try {
+        const res  = await fetch('/admin/database/health');
+        const data = await res.json();
+        document.getElementById('statEpisodes').textContent = fmt(data.episodes);
+        document.getElementById('statSegments').textContent = fmt(data.segments);
+        document.getElementById('statQA').textContent       = fmt(data.qa_pairs);
+        document.getElementById('statDBSize').textContent   = (data.database_size_mb || 0).toFixed(1) + ' MB';
+    } catch (e) {
+        console.error('DB health error:', e);
+    }
+}
+
+function fmt(n) {
+    if (n == null) return '—';
+    return Number(n).toLocaleString('hr');
+}
+
+async function loadEpisodes() {
+    const tbody = document.getElementById('episodesTable');
+    try {
+        const res  = await fetch('/admin/episodes');
+        const data = await res.json();
+
+        if (!data.items || data.items.length === 0) {
+            tbody.innerHTML = `
+                <tr><td colspan="6">
+                    <div class="data-table-empty">
+                        <div class="empty-state-icon" style="margin:0 auto 12px;"><i class="fas fa-inbox"></i></div>
+                        <p>Nema epizoda</p>
+                    </div>
+                </td></tr>`;
+            return;
+        }
+
+        const cnt = document.getElementById('episodeCount');
+        cnt.textContent = data.items.length + ' epizoda';
+        cnt.style.display = 'inline-flex';
+
+        tbody.innerHTML = data.items.map(ep => {
+            const badge = statusBadge(ep.status);
+            const dur   = ep.duration_sec ? Math.floor(ep.duration_sec / 60) + ' min' : '—';
+            const date  = ep.created_at ? new Date(ep.created_at).toLocaleDateString('hr') : '—';
+            return `
+                <tr>
+                    <td>
+                        <div class="td-primary">${escHtml(ep.title || ep.episode_id)}</div>
+                        <div class="td-mono" style="margin-top:2px;">${escHtml(ep.episode_id || '')}</div>
+                    </td>
+                    <td>${badge}</td>
+                    <td>${dur}</td>
+                    <td>${ep.segments_count ?? '—'}</td>
+                    <td>${ep.qa_count ?? '—'}</td>
+                    <td style="color:var(--text-muted);">${date}</td>
+                </tr>
+            `;
+        }).join('');
+    } catch (e) {
+        tbody.innerHTML = `
+            <tr><td colspan="6">
+                <div class="data-table-empty" style="color:var(--red-text);">
+                    <i class="fas fa-exclamation-circle" style="margin-bottom:8px;display:block;font-size:1.25rem;"></i>
+                    Greška pri učitavanju epizoda
+                </div>
+            </td></tr>`;
+    }
+}
+
+function statusBadge(status) {
+    const map = {
+        completed:  ['badge-green',  'fa-check-circle',  'Završeno'],
+        processing: ['badge-yellow', 'fa-spinner fa-spin','Obrada...'],
+        queued:     ['badge-blue',   'fa-clock',          'U redu'],
+        failed:     ['badge-red',    'fa-times-circle',   'Greška'],
+    };
+    const [cls, icon, label] = map[status] || ['badge-gray', 'fa-circle', status || '—'];
+    return `<span class="badge ${cls}"><i class="fas ${icon}"></i> ${label}</span>`;
+}
+
+function escHtml(s) {
+    return String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+}
+
+// ── Actions ─────────────────────────────────────────────────────────
+function showResult(type, msg) {
+    const el = document.getElementById('actionResult');
+    el.className = `alert alert-${type}`;
+    el.style.display = 'flex';
+    el.innerHTML = `
+        <i class="fas fa-${type === 'success' ? 'check-circle' : type === 'error' ? 'times-circle' : 'info-circle'}" style="margin-top:1px;flex-shrink:0;"></i>
+        <span>${escHtml(msg)}</span>
+    `;
+    setTimeout(() => { el.style.display = 'none'; }, 6000);
+}
+
+async function triggerReindex() {
+    showResult('info', 'Pokrećem reindex...');
+    try {
+        const res  = await fetch('/reindex', {method:'POST'});
+        const data = await res.json();
+        if (res.ok) {
+            const msg = data.count === 0
+                ? 'Indeks je već ažuran — nema novih embeddings.'
+                : `Reindex završen: ${data.count} novih embeddings.`;
+            showResult('success', msg);
+            await loadDatabaseHealth();
+        } else {
+            showResult('error', data.detail || 'Reindex nije uspio');
+        }
+    } catch (e) {
+        showResult('error', e.message);
+    }
+}
+
+function goToIngest() {
+    window.location.href = '/ingest.html';
+}
+
+async function checkHealth() {
+    showResult('info', 'Provjera zdravlja sustava...');
+    try {
+        const res  = await fetch('/health');
+        const data = await res.json();
+        if (res.ok) {
+            const parts = [];
+            if (data.database) parts.push('DB ✓');
+            if (data.redis)    parts.push('Redis ✓');
+            if (data.worker)   parts.push('Worker ✓');
+            showResult('success', 'Sustav je zdrav: ' + (parts.join(', ') || 'sve OK'));
+        } else {
+            showResult('error', 'Sustav nije zdrav');
+        }
+    } catch (e) {
+        showResult('error', 'Sustav nedostupan: ' + e.message);
+    }
+}
+
+// ── System status dot ───────────────────────────────────────────────
+async function checkSystemHealth() {
+    const dot  = document.getElementById('statusIndicator');
+    const text = document.getElementById('statusText');
+    try {
+        const res = await fetch('/health');
+        if (res.ok) {
+            dot.style.background = '#22c55e';
+            text.textContent     = 'Online';
+        } else {
+            dot.style.background = '#ef4444';
+            text.textContent     = 'Greška';
+        }
+    } catch {
+        dot.style.background = '#ef4444';
+        text.textContent     = 'Offline';
+    }
+}
+
+setInterval(checkSystemHealth, 30000);
+checkSystemHealth();
+loadData();
+</script>
+</body>
+</html>

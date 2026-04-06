@@ -1,0 +1,446 @@
+<!DOCTYPE html>
+<html lang="hr" class="h-full">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Content Studio — Korado AI</title>
+    <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+    <meta http-equiv="Pragma" content="no-cache">
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
+    <link rel="stylesheet" href="/style.css">
+</head>
+<body class="h-full">
+<div class="page-shell">
+
+    <!-- Sidebar -->
+    <div class="sidebar">
+        <div style="padding: 12px 12px 8px;">
+            <div style="display:flex;align-items:center;gap:10px;padding:10px 12px;">
+                <div style="width:32px;height:32px;border-radius:8px;background:linear-gradient(135deg,#7c3aed,#2563eb);display:flex;align-items:center;justify-content:center;flex-shrink:0;">
+                    <i class="fas fa-brain" style="color:#fff;font-size:0.875rem;"></i>
+                </div>
+                <div>
+                    <p style="font-size:0.9375rem;font-weight:600;margin:0;color:#fff;">Korado AI</p>
+                    <p style="font-size:0.75rem;margin:0;opacity:0.45;">Podcast Knowledge</p>
+                </div>
+            </div>
+        </div>
+
+        <nav style="flex:1;padding:4px 12px;display:flex;flex-direction:column;gap:2px;">
+            <a href="/chat.html" class="sidebar-link">
+                <i class="fas fa-comment-dots w-4"></i>
+                <span>Chat</span>
+            </a>
+            <a href="/ingest.html" class="sidebar-link active">
+                <i class="fas fa-upload w-4"></i>
+                <span>Content Studio</span>
+            </a>
+            <a href="/admin.html" class="sidebar-link">
+                <i class="fas fa-chart-line w-4"></i>
+                <span>Admin</span>
+            </a>
+        </nav>
+
+        <div style="padding:12px;border-top:1px solid rgba(255,255,255,0.08);">
+            <div class="sidebar-link" style="gap:10px;">
+                <div style="position:relative;flex-shrink:0;">
+                    <div style="width:32px;height:32px;border-radius:50%;background:linear-gradient(135deg,#7c3aed,#2563eb);display:flex;align-items:center;justify-content:center;">
+                        <i class="fas fa-brain" style="color:#fff;font-size:0.7rem;"></i>
+                    </div>
+                    <div id="statusIndicator" style="position:absolute;bottom:-1px;right:-1px;width:10px;height:10px;border-radius:50%;background:#22c55e;border:2px solid #202123;"></div>
+                </div>
+                <div style="flex:1;min-width:0;">
+                    <p style="font-size:0.875rem;font-weight:500;margin:0;color:#fff;">Korado AI</p>
+                    <p id="statusText" style="font-size:0.75rem;margin:0;opacity:0.45;">Online</p>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Main -->
+    <div class="page-main">
+
+        <!-- Header -->
+        <div class="page-header">
+            <div class="page-header-left">
+                <h2>Content Studio</h2>
+                <p>Upravljanje i obrada podcast epizoda</p>
+            </div>
+            <div style="display:flex;gap:10px;">
+                <button class="btn btn-ghost btn-sm" onclick="loadMp3List()">
+                    <i class="fas fa-sync-alt"></i> Osvježi
+                </button>
+                <button class="btn btn-primary btn-sm" onclick="ingestAll()">
+                    <i class="fas fa-play"></i> Obradi sve
+                </button>
+            </div>
+        </div>
+
+        <!-- Body -->
+        <div class="page-body">
+            <div class="page-body-inner">
+
+                <!-- Progress card (hidden by default) -->
+                <div id="progressCard" class="card" style="display:none;">
+                    <div class="card-header">
+                        <div class="card-header-left">
+                            <h3>Obrada u tijeku</h3>
+                            <p id="progressTitle">Inicijalizacija...</p>
+                        </div>
+                        <div style="display:flex;align-items:center;gap:10px;">
+                            <span id="progressPercent" style="font-size:0.875rem;font-weight:600;color:var(--text-primary);">0%</span>
+                            <button class="btn btn-ghost btn-sm" onclick="checkJobHealth()" title="Provjeri zdravlje joba">
+                                <i class="fas fa-heartbeat"></i>
+                            </button>
+                        </div>
+                    </div>
+                    <div class="card-body" style="display:flex;flex-direction:column;gap:14px;">
+
+                        <!-- Health warning -->
+                        <div id="healthWarning" class="alert alert-warning" style="display:none;">
+                            <i class="fas fa-exclamation-triangle" style="margin-top:2px;flex-shrink:0;"></i>
+                            <div style="flex:1;">
+                                <p style="font-weight:600;margin:0 0 4px;">Job možda zaglavljen</p>
+                                <p id="healthWarningMessage" style="margin:0 0 10px;font-size:0.8125rem;"></p>
+                                <button class="btn btn-sm" onclick="recoverJob()" style="background:#d97706;color:#fff;">
+                                    <i class="fas fa-redo"></i> Pokušaj oporavak
+                                </button>
+                            </div>
+                        </div>
+
+                        <div style="display:flex;flex-direction:column;gap:8px;">
+                            <div style="display:flex;justify-content:space-between;align-items:center;">
+                                <span id="statusPhase" style="font-size:0.875rem;font-weight:500;color:var(--text-primary);">Inicijalizacija...</span>
+                                <span id="statusPhasePercent" style="font-size:0.8125rem;color:var(--text-muted);">0%</span>
+                            </div>
+                            <div class="progress-track">
+                                <div id="progressBar" class="progress-fill" style="width:0%;"></div>
+                            </div>
+                            <p id="statusMessage" style="font-size:0.8125rem;color:var(--text-muted);margin:0;"></p>
+                        </div>
+
+                        <p id="statusTime" style="font-size:0.75rem;color:var(--text-muted);margin:0;"></p>
+                    </div>
+                </div>
+
+                <!-- Server files card -->
+                <div class="card">
+                    <div class="card-header">
+                        <div class="card-header-left">
+                            <h3>MP3 datoteke</h3>
+                            <p>Dostupne datoteke na serveru</p>
+                        </div>
+                        <button class="btn btn-ghost btn-sm" onclick="loadMp3List()">
+                            <i class="fas fa-sync-alt"></i> Učitaj
+                        </button>
+                    </div>
+                    <div id="mp3List">
+                        <div class="empty-state">
+                            <div class="empty-state-icon">
+                                <i class="fas fa-folder-open"></i>
+                            </div>
+                            <h3>Nema učitanih datoteka</h3>
+                            <p>Klikni "Učitaj" da vidiš dostupne MP3 datoteke</p>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Batch action card -->
+                <div class="card">
+                    <div class="card-header">
+                        <div class="card-header-left">
+                            <h3>Skupna obrada</h3>
+                            <p>Obradi sve dostupne MP3 datoteke odjednom</p>
+                        </div>
+                    </div>
+                    <div class="card-body" style="display:flex;align-items:center;justify-content:space-between;gap:16px;">
+                        <div style="display:flex;align-items:center;gap:14px;">
+                            <div class="stat-card-icon" style="background:#ecfdf5;color:#059669;width:44px;height:44px;border-radius:12px;">
+                                <i class="fas fa-rocket"></i>
+                            </div>
+                            <div>
+                                <p style="font-size:0.9375rem;font-weight:600;color:var(--text-primary);margin:0;">Batch ingest</p>
+                                <p style="font-size:0.8125rem;color:var(--text-muted);margin:4px 0 0;">Pokreće obradu svih datoteka koje još nisu ingesirane</p>
+                            </div>
+                        </div>
+                        <button class="btn btn-primary" onclick="ingestAll()" style="flex-shrink:0;">
+                            <i class="fas fa-play"></i> Pokreni
+                        </button>
+                    </div>
+                </div>
+
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- Confirmation dialog -->
+<div id="confirmDialog" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,0.45);z-index:50;display:none;align-items:center;justify-content:center;">
+    <div style="background:#fff;border-radius:16px;padding:28px;max-width:400px;width:90%;box-shadow:0 20px 40px rgba(0,0,0,0.15);">
+        <h3 id="confirmTitle" style="font-size:1rem;font-weight:600;margin:0 0 10px;color:var(--text-primary);"></h3>
+        <p id="confirmMessage" style="font-size:0.875rem;color:var(--text-secondary);margin:0 0 22px;line-height:1.5;"></p>
+        <div style="display:flex;justify-content:flex-end;gap:10px;">
+            <button class="btn btn-ghost" onclick="closeConfirm()">Odustani</button>
+            <button class="btn btn-primary" id="confirmOk" onclick="doConfirm()">Potvrdi</button>
+        </div>
+    </div>
+</div>
+
+<script>
+// ── Confirm dialog ──────────────────────────────────────────────────
+let _confirmCallback = null;
+
+function showConfirm(title, message, okLabel, onOk) {
+    document.getElementById('confirmTitle').textContent = title;
+    document.getElementById('confirmMessage').textContent = message;
+    document.getElementById('confirmOk').textContent = okLabel || 'Potvrdi';
+    _confirmCallback = onOk;
+    const d = document.getElementById('confirmDialog');
+    d.style.display = 'flex';
+}
+function closeConfirm() {
+    document.getElementById('confirmDialog').style.display = 'none';
+    _confirmCallback = null;
+}
+function doConfirm() {
+    closeConfirm();
+    if (_confirmCallback) _confirmCallback();
+}
+
+// ── File list ───────────────────────────────────────────────────────
+async function loadMp3List() {
+    const list = document.getElementById('mp3List');
+    list.innerHTML = `<div style="padding:32px;text-align:center;"><div class="spinner spinner-lg" style="margin:0 auto;"></div></div>`;
+
+    try {
+        const res = await fetch('/audio/list');
+        const data = await res.json();
+
+        if (!data.files || data.files.length === 0) {
+            list.innerHTML = `
+                <div class="empty-state">
+                    <div class="empty-state-icon"><i class="fas fa-inbox"></i></div>
+                    <h3>Nema MP3 datoteka</h3>
+                    <p>Dodaj MP3 datoteke u audio direktorij na serveru</p>
+                </div>`;
+            return;
+        }
+
+        list.innerHTML = data.files.map(file => `
+            <div class="file-item">
+                <div class="file-icon"><i class="fas fa-file-audio"></i></div>
+                <span class="file-name" title="${file}">${file}</span>
+                <button class="btn btn-primary btn-sm" onclick="ingestSingle('${escHtml(file)}')">
+                    <i class="fas fa-play"></i> Ingest
+                </button>
+            </div>
+        `).join('');
+    } catch (e) {
+        list.innerHTML = `
+            <div class="empty-state">
+                <div class="empty-state-icon" style="background:#fee2e2;color:#991b1b;"><i class="fas fa-exclamation-circle"></i></div>
+                <h3>Greška pri učitavanju</h3>
+                <p>${escHtml(e.message)}</p>
+            </div>`;
+    }
+}
+
+function escHtml(s) {
+    return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+
+// ── Ingest actions ──────────────────────────────────────────────────
+async function ingestSingle(filename) {
+    showProgress();
+    try {
+        const res = await fetch('/audio/ingest', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({filename})
+        });
+        if (res.ok) {
+            startProgressStream();
+        } else {
+            const err = await res.json().catch(() => ({detail: res.statusText}));
+            showError(`HTTP ${res.status}: ${err.detail || res.statusText}`);
+        }
+    } catch (e) {
+        showError('Mreža nije dostupna: ' + e.message);
+    }
+}
+
+async function ingestAll() {
+    showConfirm(
+        'Pokrenuti skupnu obradu?',
+        'Bit će ingesirane sve MP3 datoteke koje još nisu obrađene.',
+        'Pokreni sve',
+        async () => {
+            showProgress();
+            try {
+                const res = await fetch('/ingest', {method:'POST'});
+                if (res.ok) startProgressStream();
+                else showError('Greška pri pokretanju batch ingesta');
+            } catch (e) {
+                showError(e.message);
+            }
+        }
+    );
+}
+
+// ── Progress UI ─────────────────────────────────────────────────────
+function showProgress() {
+    document.getElementById('progressCard').style.display = 'block';
+    document.getElementById('progressCard').scrollIntoView({behavior:'smooth',block:'start'});
+}
+
+function updateProgressUI(data) {
+    const phaseLabels = {
+        queued:              'U redu čekanja...',
+        transcribe:          'Transkribiranje audio...',
+        segment:             'Segmentacija teksta...',
+        qa_extract:          'Ekstrakcija QA parova...',
+        kg_extract:          'Ekstrakcija znanja...',
+        embed:               'Generiranje embeddinga...',
+        summary_generate:    'Generiranje sažetka...',
+        done:                'Završeno',
+        failed:              'Greška',
+    };
+
+    const phase = data.phase || 'processing';
+    const label = phaseLabels[phase] || phase;
+    const pct   = data.percent || 0;
+    const title = data.title || '';
+
+    document.getElementById('progressTitle').textContent = title || label;
+    document.getElementById('statusPhase').textContent   = label;
+    document.getElementById('statusPhasePercent').textContent = pct + '%';
+    document.getElementById('progressPercent').textContent    = pct + '%';
+    document.getElementById('progressBar').style.width        = pct + '%';
+    document.getElementById('statusMessage').textContent = data.message || '';
+
+    const started = data.started_at ? new Date(data.started_at).toLocaleTimeString() : '';
+    const updated = data.updated_at ? new Date(data.updated_at).toLocaleTimeString() : '';
+    document.getElementById('statusTime').textContent =
+        started ? `Pokrenuto: ${started}${updated ? ' · Zadnje ažuriranje: ' + updated : ''}` : '';
+}
+
+function showError(msg) {
+    const el = document.getElementById('statusMessage');
+    el.style.color = 'var(--red-text)';
+    el.textContent = 'Greška: ' + msg;
+}
+
+// ── SSE stream ──────────────────────────────────────────────────────
+let _evtSource = null;
+
+function startProgressStream() {
+    if (_evtSource) { _evtSource.close(); }
+    _evtSource = new EventSource('/admin/stream');
+    _evtSource.onmessage = (evt) => {
+        const data = JSON.parse(evt.data);
+        updateProgressUI(data);
+        if (data.active && data.video_id) startHealthMonitoring(data.video_id);
+        if (data.done) {
+            _evtSource.close();
+            stopHealthMonitoring();
+            if (data.ok) {
+                document.getElementById('statusPhase').textContent = 'Obrada završena!';
+                document.getElementById('progressBar').style.width = '100%';
+            } else {
+                showError(data.message || 'Nepoznata greška');
+            }
+        }
+    };
+    _evtSource.onerror = () => { _evtSource.close(); };
+}
+
+// ── Health monitor ──────────────────────────────────────────────────
+let _currentVideoId = null;
+let _healthInterval = null;
+
+async function checkJobHealth() {
+    if (!_currentVideoId) return;
+    try {
+        const res  = await fetch(`/admin/health/job/${_currentVideoId}`);
+        const data = await res.json();
+        const warn = document.getElementById('healthWarning');
+        if (!data.healthy) {
+            document.getElementById('healthWarningMessage').textContent =
+                data.recommendation || data.issue || 'Job je možda zaglavljen.';
+            warn.style.display = 'flex';
+        } else {
+            warn.style.display = 'none';
+        }
+    } catch {}
+}
+
+async function recoverJob() {
+    if (!_currentVideoId) return;
+    showConfirm(
+        'Pokušati oporavak?',
+        'Ovo će zaustaviti trenutni job i pokušati ga oporaviti.',
+        'Oporavi',
+        async () => {
+            const res = await fetch(`/admin/health/recover/${_currentVideoId}`, {method:'POST'});
+            const d   = await res.json();
+            if (d.success) location.reload();
+            else showError(d.message);
+        }
+    );
+}
+
+function startHealthMonitoring(id) {
+    _currentVideoId = id;
+    if (_healthInterval) clearInterval(_healthInterval);
+    _healthInterval = setInterval(checkJobHealth, 60000);
+    setTimeout(checkJobHealth, 120000);
+}
+
+function stopHealthMonitoring() {
+    if (_healthInterval) clearInterval(_healthInterval);
+    _healthInterval = null;
+    _currentVideoId = null;
+    document.getElementById('healthWarning').style.display = 'none';
+}
+
+// ── System health dot ───────────────────────────────────────────────
+async function checkSystemHealth() {
+    const dot  = document.getElementById('statusIndicator');
+    const text = document.getElementById('statusText');
+    try {
+        const res = await fetch('/health');
+        if (res.ok) {
+            dot.style.background  = '#22c55e';
+            text.textContent      = 'Online';
+        } else {
+            dot.style.background  = '#ef4444';
+            text.textContent      = 'Greška';
+        }
+    } catch {
+        dot.style.background = '#ef4444';
+        text.textContent     = 'Offline';
+    }
+}
+
+// ── Init ────────────────────────────────────────────────────────────
+setInterval(checkSystemHealth, 30000);
+checkSystemHealth();
+loadMp3List();
+
+// Check if a job is already running on load
+(async () => {
+    try {
+        const res  = await fetch('/admin/status');
+        const data = await res.json();
+        if (data.active) {
+            showProgress();
+            updateProgressUI(data);
+            startProgressStream();
+            if (data.video_id) startHealthMonitoring(data.video_id);
+        }
+    } catch {}
+})();
+</script>
+</body>
+</html>

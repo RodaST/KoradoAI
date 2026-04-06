@@ -1,0 +1,32 @@
+# Environment & secrets
+.env
+*.env
+cookies.txt
+
+# Data (audio, transcripts — too large for git)
+data/
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.Python
+*.egg-info/
+dist/
+build/
+venv/
+.venv/
+
+# Backups
+backup_*/
+
+# Editor
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+
+# Logs
+*.log
+.claude/

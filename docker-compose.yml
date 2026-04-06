@@ -1,0 +1,139 @@
+
+services:
+  postgres:
+    image: ankane/pgvector:latest
+    restart: unless-stopped
+    environment:
+      - POSTGRES_DB=korado
+      - POSTGRES_USER=korado
+      - POSTGRES_PASSWORD=korado_secure_password
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U korado"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+
+  web:
+    build: .
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+    volumes:
+      - ./:/app
+      - ./cookies.txt:/app/cookies.txt
+    environment:
+      - REDIS_URL=redis://redis:6379/0
+      - DATABASE_URL=postgresql://korado:korado_secure_password@postgres:5432/korado
+      - DATA_DIR=/app/data
+      - LLM_BACKEND=${LLM_BACKEND:-ollama}
+      - OLLAMA_BASE_URL=${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      - OLLAMA_MODEL=${OLLAMA_MODEL:-llama3.1:8b}
+      - OLLAMA_ANSWER_MODEL=${OLLAMA_ANSWER_MODEL:-llama3.2:3b}
+      - OLLAMA_TIMEOUT_SMALL=${OLLAMA_TIMEOUT_SMALL:-180}
+      - OLLAMA_TIMEOUT_LARGE=${OLLAMA_TIMEOUT_LARGE:-600}
+      - OLLAMA_NUM_PREDICT=${OLLAMA_NUM_PREDICT:-256}
+      - MAX_CONTEXT_CHARS=${MAX_CONTEXT_CHARS:-2200}
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      - OPENAI_MODEL=${OPENAI_MODEL:-gpt-4o-mini}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
+      - ANTHROPIC_MODEL=${ANTHROPIC_MODEL:-claude-haiku-4-5-20251001}
+      - ELEVENLABS_API_KEY=${ELEVENLABS_API_KEY:-}
+      - ELEVENLABS_VOICE_ID=${ELEVENLABS_VOICE_ID:-}
+      - ELEVENLABS_MODEL=${ELEVENLABS_MODEL:-eleven_multilingual_v2}
+      - TTS_LANGUAGE=${TTS_LANGUAGE:-hr}
+      - KORADO_NAME=${KORADO_NAME:-Korado}
+      - GUEST_NAME=${GUEST_NAME:-Korado}
+      - EMBEDDING_MODEL=${EMBEDDING_MODEL:-sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2}
+      - EMBEDDINGS_BACKEND=${EMBEDDINGS_BACKEND:-local}
+      - ENABLE_MULTI_QUERY=${ENABLE_MULTI_QUERY:-false}
+      - HF_TOKEN=${HF_TOKEN:-}
+      - WHISPER_MODEL=${WHISPER_MODEL:-large-v3-turbo}
+      - WHISPER_DEVICE=${WHISPER_DEVICE:-cpu}
+      - WHISPER_COMPUTE_TYPE=${WHISPER_COMPUTE_TYPE:-int8_float32}
+      - ENABLE_DIARIZATION=${ENABLE_DIARIZATION:-true}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+
+  worker:
+    build: .
+    command: rq worker --url redis://redis:6379/0 korado
+    volumes:
+      - ./:/app
+      - ./cookies.txt:/app/cookies.txt
+    environment:
+      - REDIS_URL=redis://redis:6379/0
+      - DATABASE_URL=postgresql://korado:korado_secure_password@postgres:5432/korado
+      - DATA_DIR=/app/data
+      - LLM_BACKEND=${LLM_BACKEND:-ollama}
+      - OLLAMA_BASE_URL=${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      - OLLAMA_MODEL=${OLLAMA_MODEL:-llama3.1:8b}
+      - OLLAMA_ANSWER_MODEL=${OLLAMA_ANSWER_MODEL:-llama3.2:3b}
+      - OLLAMA_TIMEOUT_SMALL=${OLLAMA_TIMEOUT_SMALL:-180}
+      - OLLAMA_TIMEOUT_LARGE=${OLLAMA_TIMEOUT_LARGE:-600}
+      - OLLAMA_NUM_PREDICT=${OLLAMA_NUM_PREDICT:-256}
+      - MAX_CONTEXT_CHARS=${MAX_CONTEXT_CHARS:-2200}
+      - EMBEDDING_MODEL=${EMBEDDING_MODEL:-sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2}
+      - EMBEDDINGS_BACKEND=${EMBEDDINGS_BACKEND:-local}
+      - ENABLE_MULTI_QUERY=${ENABLE_MULTI_QUERY:-false}
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
+      - ANTHROPIC_MODEL=${ANTHROPIC_MODEL:-claude-haiku-4-5-20251001}
+      - HF_TOKEN=${HF_TOKEN}
+      - GROQ_API_KEY=${GROQ_API_KEY}
+      - USE_GROQ_WHISPER=${USE_GROQ_WHISPER:-false}
+      - GROQ_WHISPER_MODEL=${GROQ_WHISPER_MODEL:-whisper-large-v3-turbo}
+      - WHISPER_MODEL=${WHISPER_MODEL:-large-v3-turbo}
+      - WHISPER_DEVICE=${WHISPER_DEVICE:-cpu}
+      - WHISPER_COMPUTE_TYPE=${WHISPER_COMPUTE_TYPE:-int8_float32}
+      - ENABLE_DIARIZATION=${ENABLE_DIARIZATION:-true}
+      - HF_TOKEN=${HF_TOKEN:-}
+      - ENABLE_DIARIZATION=${ENABLE_DIARIZATION:-true}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import redis; redis.Redis(host='redis', port=6379).ping()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:latest
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "9090:9090"
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+
+  grafana:
+    image: grafana/grafana:latest
+    ports:
+      - "3000:3000"
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
