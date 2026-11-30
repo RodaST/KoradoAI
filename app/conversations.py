@@ -81,8 +81,8 @@ def load_messages(conversation_id: int, limit: int = 200) -> list[dict]:
     with get_db_cursor() as cur:
         cur.execute(
             """
-            SELECT role, content, sources, created_at FROM (
-                SELECT id, role, content, sources, created_at
+            SELECT role, content, sources, mode, created_at FROM (
+                SELECT id, role, content, sources, mode, created_at
                   FROM messages WHERE conversation_id = %s
                  ORDER BY id DESC LIMIT %s
             ) t ORDER BY id ASC
@@ -92,7 +92,8 @@ def load_messages(conversation_id: int, limit: int = 200) -> list[dict]:
         return [dict(r) for r in cur.fetchall()]
 
 
-def save_turn(conversation_id: int, question: str, answer: str, sources: list | None) -> None:
+def save_turn(conversation_id: int, question: str, answer: str, sources: list | None,
+              mode: Optional[str] = None) -> None:
     """Persist one question/answer pair. Never raises — a history write must not
     fail a request whose answer the user already received."""
     try:
@@ -102,8 +103,9 @@ def save_turn(conversation_id: int, question: str, answer: str, sources: list | 
                 (conversation_id, question),
             )
             cur.execute(
-                "INSERT INTO messages (conversation_id, role, content, sources) VALUES (%s, 'assistant', %s, %s)",
-                (conversation_id, answer, json.dumps(sources or [])),
+                "INSERT INTO messages (conversation_id, role, content, sources, mode) "
+                "VALUES (%s, 'assistant', %s, %s, %s)",
+                (conversation_id, answer, json.dumps(sources or []), mode),
             )
             # First question doubles as the conversation's name in the sidebar.
             cur.execute(

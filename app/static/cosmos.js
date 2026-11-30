@@ -130,9 +130,10 @@
                 s.tw += s.s;
                 s.px = s.x - mouse.x * 10 * s.z; s.py = s.y - mouse.y * 10 * s.z;   // položaj na zaslonu (za hranjenje)
                 const e = s.e || 0;                                    // energija od prašine: zvijezda naraste i posvijetli
-                ctx.globalAlpha = Math.min(1, s.a * (1 + e * 1.6)) * (0.55 + 0.45 * Math.sin(s.tw));
+                ctx.globalAlpha = s.izvor ? 0.85 + 0.15 * Math.sin(s.tw)            // zvijezda koja zrači stalno sjaji
+                    : Math.min(1, s.a * (1 + e * 1.6)) * (0.55 + 0.45 * Math.sin(s.tw));
                 ctx.fillStyle = '#e6e4ff';
-                ctx.beginPath(); ctx.arc(s.px, s.py, s.r * (1 + e * 0.9), 0, TAU); ctx.fill();
+                ctx.beginPath(); ctx.arc(s.px, s.py, (s.izvor ? Math.max(s.r, 0.6) : s.r) * (1 + e * 0.9), 0, TAU); ctx.fill();
             }
             ctx.globalAlpha = 1;
 
@@ -197,22 +198,30 @@
             const sveZ = natpisOkvir ? [...zabrane, [natpisOkvir[0] - 28, natpisOkvir[1] - 28, natpisOkvir[2] + 28, natpisOkvir[3] + 28]] : zabrane;
             const uTekstu = (x, y) => sveZ.some((z) => x > z[0] && x < z[2] && y > z[1] && y < z[3]);
             for (const st of sky) if (st.px !== undefined && !(st.uP = uPortretu(st.px, st.py) || uTekstu(st.px, st.py))) grid.set(((st.px / 12) | 0) * 4096 + ((st.py / 12) | 0), st);
-            if (life > 3 && Math.random() < dt * (life > 7 ? 0.013 : 0.003) * (1 + life / 25)) {   // nakon natpisa nebo se budi brže   // s vremenom se budi sve više zvijezda
+            if (life > 3 && Math.random() < dt * (life > 7 ? 0.022 : 0.008) * (1 + life / 25)) {   // nakon natpisa nebo se budi brže   // s vremenom se budi sve više zvijezda
                 const st = sky[(Math.random() * sky.length) | 0];
-                if (st && !st.uP && st.px !== undefined && (st.px > W * 0.5 || Math.random() < 0.45)) st.cilje = Math.min(1.8, (st.e || 0) + rand(0.25, 0.6));
+                if (st && !st.uP && st.px !== undefined && (st.px > W * 0.5 || Math.random() < 0.45)) st.cilje = Math.min(1.8, (st.e || 0) + rand(0.8, 1.2));   // jedno buđenje dovoljno je da počne zračiti
             }
+            // izvori: ograničen broj većih zvijezda, razmaknutih po nebu, zrači gusto da se vidi; ostale zrače slabo
+            const izvori = sky.filter((st) => st.izvor && !st.uP);
+            const najviseIzvora = Math.min(24, Math.round((W * H) / 54000), 3 + Math.max(0, life - 3) * 1.5);
+            const zracnih = sky.reduce((n, st) => n + (!st.uP && (st.e || 0) >= 0.7 ? 1 : 0), 0);
             for (const st of sky) {
-                if (st.uP) { st.e = 0; st.cilje = 0; continue; }
-                if (st.cilje > (st.e || 0)) st.e = Math.min(st.cilje, (st.e || 0) + dt * 0.0007);   // raste lagano
+                if (st.uP) { st.e = 0; st.cilje = 0; st.izvor = 0; continue; }
+                if (st.cilje > (st.e || 0)) st.e = Math.min(st.cilje, (st.e || 0) + dt * 0.0022);   // naraste za oko pola sekunde
                 if ((st.e || 0) < 0.7) { if (st.e) st.e = Math.max(0, st.e - dt * 0.000004); continue; }
-                const kapa = Math.min(260, 30 + life * 2 + Math.max(0, life - 7) * 3);       // dopušteno zračećih raste s vremenom (≈ 2 min do punog neba)
+                const kapa = 40 + life * 4 + Math.max(0, life - 7) * 6;       // dopušteno zračećih raste s vremenom, bez gornje granice
                 if (++budne > kapa) continue;
-                let nz = dt * 0.03 * Math.min(1.2, st.e - 0.6) * Math.min(1, 36 / kapa) * 1.4;   // više zvijezda → svaka tiše nz = Math.floor(nz) + (Math.random() < nz % 1 ? 1 : 0);
-                while (nz-- > 0 && waves.length < 5000) {
+                if (!st.izvor && st.e >= 0.8 && izvori.length < najviseIzvora
+                    && izvori.every((q) => (q.px - st.px) ** 2 + (q.py - st.py) ** 2 > 120 * 120)) { st.izvor = now; st.e = st.cilje = Math.max(st.e, 1.5); izvori.push(st); }
+                let nz = st.izvor ? dt * 0.028 * Math.min(1, (now - st.izvor) / 1500)      // izvor: zračenje se postupno pojača
+                                  : dt * Math.min(0.002, 0.06 / Math.max(1, zracnih)) * Math.min(1, st.e);
+                nz = Math.floor(nz) + (Math.random() < nz % 1 ? 1 : 0);
+                while (nz-- > 0 && waves.length < 7500) {
                     const a = rand(0, TAU);
-                    waves.push({ x: st.px + Math.cos(a) * 2, y: st.py + Math.sin(a) * 2, vx: Math.cos(a), vy: Math.sin(a), sp: rand(0.03, 0.07), delay: 0, fin: rand(400, 800),
-                                 age: 0, from: -1, hit: true, hitAt: 0, life: rand(4500, 8000),
-                                 a0: rand(0.6, 1), r: rand(0.55, 0.75), ph: rand(0, TAU), tws: rand(0.006, 0.014), wob: rand(0, TAU) });
+                    waves.push({ x: st.px + Math.cos(a) * 2, y: st.py + Math.sin(a) * 2, vx: Math.cos(a), vy: Math.sin(a), sp: rand(0.12, 0.18), sp0: rand(0.006, 0.022), delay: 0, fin: rand(150, 350),
+                                 age: 0, from: -1, hit: false, life: rand(4500, 6500),   // vidljiva odmah uz zvijezdu, kreće polako pa ubrza do brzine prašine s portreta
+                                 a0: st.izvor ? rand(0.75, 1) : rand(0.45, 0.9), r: st.izvor ? rand(0.7, 1.15) : rand(0.45, 0.9), ph: rand(0, TAU), tws: rand(0.006, 0.014), wob: rand(0, TAU) });
                 }
             }
             // EXPLORA: od 2. do 4. sekunde svaka zvijezda natpisa dobije svoju česticu iz jednog od portreta
@@ -276,7 +285,8 @@
                     // pri dolasku sve sporije, kao da se lagano hvata za svoje mjesto
                     if (dd < 60) w.sp = Math.max(0.025, Math.min(w.sp, 0.28 * Math.pow(dd / 60, 1.2)));
                 }
-                const v = w.cilj !== undefined ? w.sp : w.sp * Math.max(0.4, 1 - w.age / 9000);   // putuje daleko, po cijelom ekranu
+                const sp = w.sp0 === undefined ? w.sp : w.sp0 + (w.sp - w.sp0) * Math.min(1, w.age / 6000) ** 3;
+                const v = w.cilj !== undefined ? w.sp : sp * Math.max(0.4, 1 - w.age / 9000);   // putuje daleko, po cijelom ekranu
                 const wob = Math.sin(w.age * 0.002 + w.wob) * 0.012;
                 w.x += (w.vx - w.vy * wob) * v * dt; w.y += (w.vy + w.vx * wob) * v * dt;
                 // hranjenje: prašina koja prođe blizu zvijezde na nebu malo je nahrani (jednom po čestici)

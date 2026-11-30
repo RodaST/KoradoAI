@@ -710,4 +710,8 @@ async def auth_middleware(request: Request, call_next):
     response.headers["X-Frame-Options"] = "SAMEORIGIN"
     response.headers["Content-Security-Policy"] = "frame-ancestors 'self'"
     response.headers["Referrer-Policy"] = "same-origin"
+    # Pages and their assets: always revalidate (ETag → cheap 304). Without this,
+    # phones kept an old chat.css after a deploy.
+    if path.endswith((".html", ".css", ".js", ".svg", "/portret.json")) or path == "/":
+        response.headers["Cache-Control"] = "no-cache"
     return response

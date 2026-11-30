@@ -226,8 +226,14 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // Deep link from the Explora page: /?mode=explora&q=...
     const params = new URLSearchParams(location.search);
-    if (params.get('mode')) currentMode = params.get('mode') === 'explora' ? 'explora' : 'korado';
-    applyMode();
+    // The link's mode becomes the saved choice and leaves the URL: otherwise a
+    // new conversation or a refresh would bring back a different mode.
+    if (params.get('mode')) {
+        setMode(params.get('mode'));
+        history.replaceState(null, '', location.pathname + location.hash);
+    } else {
+        applyMode();
+    }
     loadIdentity();
     loadConversations();
     window.addEventListener('hashchange', route);
@@ -319,10 +325,13 @@ async function openConversation(conversationId) {
                 addMessage(m.content, 'user');
                 pendingQuestion = m.content;
             } else {
-                addMessage(m.content, 'assistant', m.sources || [], '', pendingQuestion || '');
+                addMessage(m.content, 'assistant', m.sources || [], '', pendingQuestion || '', m.mode);
                 pendingQuestion = null;
             }
         }
+        // Continue in the mode of the last answer; older messages have none.
+        const lastMode = messages.filter(m => m.role === 'assistant').pop()?.mode;
+        if (lastMode) setMode(lastMode);
         container.insertAdjacentHTML('beforeend', '<div class="thread-pad"></div>');
         container.scrollTop = container.scrollHeight;
         renderConversations();
@@ -341,7 +350,7 @@ async function deleteConversation(conversationId) {
 function startNewConversation() {
     currentConversationId = null;
     conversationHistory = [];
-    location.href = '/chat.html' + (currentMode === 'explora' ? '?mode=explora' : '');
+    location.href = '/chat.html?mode=' + currentMode;
 }
 
 /* ───────── unos ───────── */
@@ -384,8 +393,10 @@ async function sendQuestion() {
     addMessage(question, 'user');
 
     // Create streaming message bubble
+    // Fixed for this question: the switch may be flipped while it streams.
+    const mode = currentMode;
     const msgId = nextMessageId();
-    const streamDiv = createStreamingBubble(msgId);
+    const streamDiv = createStreamingBubble(msgId, mode);
     chatContainer.appendChild(streamDiv);
     chatContainer.insertAdjacentHTML('beforeend', '<div class="thread-pad"></div>');
     scrollToEnd(true);
@@ -404,7 +415,7 @@ async function sendQuestion() {
         const response = await fetch('/ask/stream', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ question, korado_only: true, conversation_id: currentConversationId, mode: currentMode }),
+            body: JSON.stringify({ question, korado_only: true, conversation_id: currentConversationId, mode }),
             credentials: 'same-origin'
         });
 
@@ -503,11 +514,17 @@ function actionsHtml(msgId, sources) {
     </div>`;
 }
 
-function createStreamingBubble(msgId) {
+// Who wrote the answer. Empty for messages saved before modes were recorded.
+function modeLabel(mode) {
+    return Object.hasOwn(MODE_UI, mode || '') ? `<div class="by">${MODE_UI[mode].label}</div>` : '';
+}
+
+function createStreamingBubble(msgId, mode) {
     const div = document.createElement('div');
     div.id = msgId;
     div.className = 'turn msg-ai';
     div.innerHTML = `
+        ${modeLabel(mode)}
         <div id="${msgId}-content" class="prose" aria-live="polite" aria-busy="true">
             <span class="thinking"><span>Pretražujem emisije</span></span>
         </div>
@@ -560,7 +577,7 @@ function finalizeStreamingBubble(msgId, answer, question, sources, confidence, s
 // Map msgId -> {question, answer} for feedback/TTS
 const messageStore = {};
 
-function addMessage(content, role, sources = [], confidence = '', question = '') {
+function addMessage(content, role, sources = [], confidence = '', question = '', mode = '') {
     const chatContainer = document.getElementById('chatContainer');
     const messageDiv = document.createElement('div');
 
@@ -574,6 +591,7 @@ function addMessage(content, role, sources = [], confidence = '', question = '')
         messageDiv.className = 'turn msg-ai';
         const tag = confidenceTag(confidence);
         messageDiv.innerHTML = `
+            ${modeLabel(mode)}
             <div id="${msgId}-content" class="prose">${formatMarkdown(content)}</div>
             ${tag ? `<div class="note">${tag}</div>` : ''}
             ${actionsHtml(msgId, sources)}

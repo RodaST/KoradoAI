@@ -540,7 +540,8 @@ def ask(req: AskRequest, user=Depends(require_approved_user)):
             mode=req.mode,
         )
         result["conversation_id"] = conversation_id
-        save_turn(conversation_id, req.question, result.get("answer", ""), result.get("sources"))
+        save_turn(conversation_id, req.question, result.get("answer", ""), result.get("sources"),
+                  mode=result.get("mode", req.mode))
         return result
     except Exception as e:
         logger.exception("Ask failed")
@@ -597,7 +598,8 @@ def ask_stream(req: AskRequest, user=Depends(require_approved_user)):
             # answer the user actually saw.
             answer = final_meta.get("answer") or "".join(answer_parts)
             if answer:
-                save_turn(conversation_id, req.question, answer, final_meta.get("sources"))
+                save_turn(conversation_id, req.question, answer, final_meta.get("sources"),
+                          mode=final_meta.get("mode", req.mode))
             yield "data: [DONE]\n\n"
         except Exception:
             logger.exception("Streaming ask failed")

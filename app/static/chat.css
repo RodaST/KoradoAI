@@ -156,6 +156,8 @@ svg.i { width: 20px; height: 20px; flex-shrink: 0; stroke: currentColor; fill: n
 .app.view-frame .head { display: none; }
 @media (max-width: 768px) { .app.view-frame .head { display: flex; } }
 .app.is-empty .head { position: absolute; top: 0; left: 0; right: 0; }
+/* mobitel: izvan razgovora zaglavlje zauzima svoj prostor, da ikona izbornika ne prekrije naslov stranice */
+@media (max-width: 768px) { .app.is-empty.view-emisije .head, .app.is-empty.view-frame .head { position: relative; } }
 .app.is-empty .thread { flex: 0 0 auto; overflow: visible; }
 .app.is-empty .dock { padding-bottom: 14vh; }
 .app.is-empty .disclaimer { visibility: hidden; }
@@ -194,6 +196,7 @@ svg.i { width: 20px; height: 20px; flex-shrink: 0; stroke: currentColor; fill: n
 @keyframes breathe { 0%, 100% { transform: scale(.75); } 50% { transform: scale(1); } }
 @keyframes shimmer { from { background-position: 100% 0; } to { background-position: -100% 0; } }
 
+.by { margin-bottom: 6px; font-size: 13px; font-weight: 600; color: var(--ink-3); }
 .note { margin-top: 12px; font-size: 13px; color: var(--ink-3); }
 .note .warn { color: var(--warn); } .note .ok { color: var(--ok); } .note .bad { color: var(--bad); }
 

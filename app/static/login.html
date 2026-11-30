@@ -6,7 +6,7 @@
     <title>Prijava · Mali Korado</title>
     <meta name="theme-color" content="#07070b">
     <link rel="icon" type="image/svg+xml" href="/korado-mark.svg">
-    <link rel="stylesheet" href="/auth.css">
+    <link rel="stylesheet" href="/auth.css?v=20261130c">
 </head>
 <body class="auth">
 
@@ -45,7 +45,7 @@
     <p class="foot">Mali Korado može griješiti · <a href="/privacy.html">Privatnost</a><span id="portretPotpis"></span></p>
 </main>
 
-<script src="/cosmos.js"></script>
+<script src="/cosmos.js?v=20261130c"></script>
 <script>
 // Lijevo lice (Korado) spušteno da mu oči budu u razini desnog (Elvis): oči su na 39 % i 42 % visine kadra.
 function oci(i, a) { return i ? a : { ...a, y: a.y + 0.04 * a.h }; }
@@ -64,8 +64,9 @@ const cosmos = Cosmos.mount(document.getElementById('cosmos'), {
         el.append(el.textContent ? ', ' : ' · Izvor portreta: ', a);
     },
     // jedno lice u sredini lijeve strane; dva lica jedno nasuprot drugome (Korado i Elvis)
+    // mobitel: vrh portreta je 98 px od vrha, ispod natpisa „EXPLORA”
     anchor: (W, H, i = 0, n = 1) => n === 2
-        ? oci(i, W < 960 ? { x: i ? 0.75 : 0.25, y: 0.19, h: 0.24 } : { x: i ? 0.44 : 0.13, ...portretnaPovrsina(H, 0.82) })
+        ? oci(i, W < 960 ? { x: i ? 0.75 : 0.25, y: 98 / H + 0.12, h: 0.24 } : { x: i ? 0.44 : 0.13, ...portretnaPovrsina(H, 0.82) })
         : (W < 960 ? { x: 0.5, y: 0.19, h: 0.3 } : { x: 0.3, ...portretnaPovrsina(H, 0.95) }),
 });
 

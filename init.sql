@@ -143,6 +143,7 @@ CREATE TABLE messages (
     role VARCHAR(20) NOT NULL,  -- user, assistant, system
     content TEXT NOT NULL,
     sources JSONB,  -- Array of {episode_id, segment_id, timestamp}
+    mode VARCHAR(20),  -- assistant: korado | explora; NULL before 0012
     created_at TIMESTAMP DEFAULT NOW()
 );
 
