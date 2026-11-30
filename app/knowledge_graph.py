@@ -14,7 +14,8 @@ import json
 import logging
 from typing import List, Dict, Tuple, Optional, Set
 from collections import defaultdict, Counter
-from .database import get_db_cursor, atomic_transaction
+from psycopg2.extras import execute_values
+from .database import get_db_cursor
 
 logger = logging.getLogger(__name__)
 
@@ -49,52 +50,73 @@ _LLM_EXTRACT_SYSTEM = (
 )
 
 
-def _extract_entities_with_llm(text: str) -> Dict[str, List[str]]:
-    """Use Claude Haiku to extract entities from Croatian text.
+def _empty_entity_bucket() -> Dict[str, List[str]]:
+    return {"persons": [], "organizations": [], "topics": []}
 
-    Returns dict with keys: persons, organizations, topics.
-    Each value is a list of entity name strings.
+
+def _extract_entities_with_llm(text: str) -> Dict[str, List[str]]:
+    """Use Claude Haiku to extract entities from a single Croatian text."""
+    result = _extract_entities_batch_with_llm([text])
+    return result[0] if result else _empty_entity_bucket()
+
+
+def _extract_entities_batch_with_llm(texts: List[str]) -> List[Dict[str, List[str]]]:
+    """Batch version: extract entities from many texts in one LLM call.
+
+    Returns a list aligned with ``texts``. Falls back to empty buckets if
+    ANTHROPIC_API_KEY is missing or the call fails.
     """
+    n = len(texts)
+    if n == 0:
+        return []
     api_key = os.getenv("ANTHROPIC_API_KEY")
     if not api_key:
-        return {"persons": [], "organizations": [], "topics": []}
+        return [_empty_entity_bucket() for _ in texts]
 
-    prompt = f"""Izvuci entitete iz sljedećeg hrvatskog teksta.
+    numbered = "\n\n".join(
+        f"---SEGMENT {i}---\n{(t or '')[:1500]}" for i, t in enumerate(texts)
+    )
+    prompt = f"""Izvuci entitete iz svakog od sljedećih {n} segmenata hrvatskog teksta.
 
-TEKST:
-{text[:2000]}
+SEGMENTI:
+{numbered}
 
-Vrati JSON s točno ovim ključevima:
+Vrati JSON s jednim ključem "segments" — nizom od točno {n} objekata, po jedan po segmentu (istim redoslijedom):
 {{
-  "persons": ["Ime Prezime", ...],           // osobe (puna imena ako su poznata)
-  "organizations": ["Naziv organizacije", ...], // tvrtke, institucije, sveučilišta
-  "topics": ["Tema", ...]                    // glavne teme (2-5 ključnih tema)
+  "segments": [
+    {{
+      "index": 0,
+      "persons": ["Ime Prezime", ...],
+      "organizations": ["Naziv organizacije", ...],
+      "topics": ["Tema", ...]
+    }},
+    ...
+  ]
 }}
 
-Vrati SAMO JSON, bez objašnjenja. Ako nema entiteta određenog tipa, vrati prazan niz."""
+Vrati SAMO JSON, bez objašnjenja. Ako segment nema entiteta određenog tipa, vrati prazan niz za taj ključ."""
 
     try:
-        import anthropic as _anthropic
-        client = _anthropic.Anthropic(api_key=api_key)
-        msg = client.messages.create(
-            model=os.getenv("ANTHROPIC_MODEL", "claude-haiku-4-5-20251001"),
-            max_tokens=512,
-            system=_LLM_EXTRACT_SYSTEM,
-            messages=[{"role": "user", "content": prompt}],
-        )
-        raw = msg.content[0].text.strip()
+        from . import llm
+        raw = llm.complete(prompt, _LLM_EXTRACT_SYSTEM,
+                           max_tokens=min(8000, 1000 + 180 * n), effort="low")
         match = re.search(r'\{.*\}', raw, re.DOTALL)
-        if match:
-            data = json.loads(match.group(0))
-            return {
-                "persons": [str(p) for p in data.get("persons", [])],
-                "organizations": [str(o) for o in data.get("organizations", [])],
-                "topics": [str(t) for t in data.get("topics", [])],
-            }
+        if not match:
+            return [_empty_entity_bucket() for _ in texts]
+        data = json.loads(match.group(0))
+        out = [_empty_entity_bucket() for _ in texts]
+        for item in data.get("segments", []):
+            idx = item.get("index")
+            if isinstance(idx, int) and 0 <= idx < n:
+                out[idx] = {
+                    "persons": [str(p) for p in item.get("persons", [])],
+                    "organizations": [str(o) for o in item.get("organizations", [])],
+                    "topics": [str(t) for t in item.get("topics", [])],
+                }
+        return out
     except Exception as e:
-        logger.warning("LLM entity extraction error: %s", e)
-
-    return {"persons": [], "organizations": [], "topics": []}
+        logger.warning("LLM batched entity extraction error: %s", e)
+        return [_empty_entity_bucket() for _ in texts]
 
 
 class EntityExtractor:
@@ -132,32 +154,54 @@ class EntityExtractor:
                     break
         return topics
 
-    def extract_all_entities(self, text: str, known_guests: List[str] = None) -> Dict[str, List]:
-        """Extract entities. Tries LLM first, falls back to rule-based."""
-        llm_result = _extract_entities_with_llm(text)
+    def _shape_llm_result(
+        self,
+        text: str,
+        llm_result: Dict[str, List[str]],
+        known_guests: Optional[List[str]],
+    ) -> Dict[str, List]:
+        persons = [(name, 0, 0) for name in llm_result["persons"]]
+        known_guests = known_guests or []
+        for guest in known_guests:
+            if guest and guest.lower() in text.lower():
+                if not any(name.lower() == guest.lower() for name, _, _ in persons):
+                    persons.append((guest, 0, 0))
+        return {
+            "persons": persons,
+            "organizations": [(name, 0, 0) for name in llm_result["organizations"]],
+            "topics": llm_result["topics"],
+        }
 
-        if llm_result["persons"] or llm_result["organizations"] or llm_result["topics"]:
-            # LLM succeeded — convert names to (name, 0, 0) tuples for persons/orgs
-            # (char offsets are 0,0 since LLM doesn't return positions)
-            persons = [(name, 0, 0) for name in llm_result["persons"]]
-            # Also add known guests from diarization
-            known_guests = known_guests or []
-            for guest in known_guests:
-                if guest and guest.lower() in text.lower():
-                    if not any(name.lower() == guest.lower() for name, _, _ in persons):
-                        persons.append((guest, 0, 0))
-            return {
-                "persons": persons,
-                "organizations": [(name, 0, 0) for name in llm_result["organizations"]],
-                "topics": llm_result["topics"],
-            }
-
-        # Fallback to rule-based
+    def _rule_based(self, text: str, known_guests: Optional[List[str]]) -> Dict[str, List]:
         return {
             "persons": self.extract_persons(text, known_guests),
             "organizations": self.extract_organizations(text),
             "topics": self.extract_topics(text),
         }
+
+    def extract_all_entities(self, text: str, known_guests: List[str] = None) -> Dict[str, List]:
+        """Extract entities. Tries LLM first, falls back to rule-based."""
+        llm_result = _extract_entities_with_llm(text)
+        if llm_result["persons"] or llm_result["organizations"] or llm_result["topics"]:
+            return self._shape_llm_result(text, llm_result, known_guests)
+        return self._rule_based(text, known_guests)
+
+    def extract_all_entities_batch(
+        self, texts: List[str], known_guests: List[str] = None
+    ) -> List[Dict[str, List]]:
+        """Batched variant: one LLM call per batch of segments.
+
+        Falls back to rule-based extraction for any segment the LLM returned
+        nothing for (e.g. credit exhaustion, JSON parse failure).
+        """
+        llm_results = _extract_entities_batch_with_llm(texts)
+        out: List[Dict[str, List]] = []
+        for text, res in zip(texts, llm_results):
+            if res["persons"] or res["organizations"] or res["topics"]:
+                out.append(self._shape_llm_result(text, res, known_guests))
+            else:
+                out.append(self._rule_based(text, known_guests))
+        return out
 
 
 def normalize_entity_name(name: str) -> str:
@@ -169,6 +213,9 @@ def normalize_entity_name(name: str) -> str:
 
 def get_or_create_entity(entity_type: str, name: str, description: str = None) -> int:
     """Get existing entity or create new one."""
+    from .text_utils import to_latin
+    name = to_latin(name)
+    description = to_latin(description) if description else description
     canonical_name = normalize_entity_name(name)
     
     with get_db_cursor() as cur:
@@ -203,15 +250,44 @@ def insert_entity_mentions(segment_id: int, entity_id: int, mentions: List[Tuple
     """Insert entity mentions for a segment."""
     if not mentions:
         return
-    
+
+    rows = [
+        (entity_id, segment_id, mention_text, start_char, end_char)
+        for mention_text, start_char, end_char in mentions
+    ]
     with get_db_cursor() as cur:
-        for mention_text, start_char, end_char in mentions:
-            cur.execute("""
-                INSERT INTO entity_mentions 
+        execute_values(
+            cur,
+            """
+            INSERT INTO entity_mentions
                 (entity_id, segment_id, mention_text, start_char, end_char)
-                VALUES (%s, %s, %s, %s, %s)
-                ON CONFLICT (entity_id, segment_id, start_char) DO NOTHING
-            """, (entity_id, segment_id, mention_text, start_char, end_char))
+            VALUES %s
+            ON CONFLICT (entity_id, segment_id, start_char) DO NOTHING
+            """,
+            rows,
+            page_size=500,
+        )
+
+
+def insert_entity_mentions_bulk(rows: List[Tuple[int, int, str, int, int]]):
+    """Batch-insert entity mentions across many segments/entities in one call.
+
+    rows: list of (entity_id, segment_id, mention_text, start_char, end_char).
+    """
+    if not rows:
+        return
+    with get_db_cursor() as cur:
+        execute_values(
+            cur,
+            """
+            INSERT INTO entity_mentions
+                (entity_id, segment_id, mention_text, start_char, end_char)
+            VALUES %s
+            ON CONFLICT (entity_id, segment_id, start_char) DO NOTHING
+            """,
+            rows,
+            page_size=500,
+        )
 
 
 def extract_entities_for_episode(episode_id: int, guest_name: str = None) -> Dict[str, int]:
@@ -241,53 +317,65 @@ def extract_entities_for_episode(episode_id: int, guest_name: str = None) -> Dic
     # Combine all text for topic detection
     full_text = ' '.join(seg['text'] or '' for seg in segments)
     episode_topics = extractor.extract_topics(full_text)
-    
-    # Extract and store topics
-    for topic_name in episode_topics:
+
+    # Resolve topic IDs in one SELECT, then batch-insert episode_topics
+    if episode_topics:
         with get_db_cursor() as cur:
-            cur.execute("SELECT id FROM topics WHERE name = %s", (topic_name,))
-            topic_row = cur.fetchone()
-            if topic_row:
-                topic_id = topic_row['id']
-                # Associate topic with episode
-                cur.execute("""
+            cur.execute(
+                "SELECT id FROM topics WHERE name = ANY(%s)",
+                (list(episode_topics),),
+            )
+            topic_ids = [r['id'] for r in cur.fetchall()]
+            if topic_ids:
+                execute_values(
+                    cur,
+                    """
                     INSERT INTO episode_topics (episode_id, topic_id, relevance_score)
-                    VALUES (%s, %s, 0.5)
+                    VALUES %s
                     ON CONFLICT (episode_id, topic_id) DO NOTHING
-                """, (episode_id, topic_id))
-                stats['topics'] += 1
+                    """,
+                    [(episode_id, tid, 0.5) for tid in topic_ids],
+                    page_size=500,
+                )
+                stats['topics'] += len(topic_ids)
     
-    # Process each segment for entity mentions
+    # Process each segment for entity mentions (batched LLM calls)
     entity_mentions_by_segment = defaultdict(list)  # segment_id -> [(entity_id, mentions)]
+
+    non_empty = [(seg['id'], (seg['text'] or '').strip()) for seg in segments]
+    non_empty = [(sid, txt) for sid, txt in non_empty if txt]
+
+    batch_size = int(os.getenv("KG_LLM_BATCH_SIZE", "8"))
+    for start in range(0, len(non_empty), batch_size):
+        batch = non_empty[start:start + batch_size]
+        batch_texts = [txt for _, txt in batch]
+        batch_results = extractor.extract_all_entities_batch(batch_texts, known_guests)
+
+        for (segment_id, _text), entities in zip(batch, batch_results):
+            for person_name, start_char, end_char in entities['persons']:
+                entity_id = get_or_create_entity('person', person_name)
+                entity_mentions_by_segment[segment_id].append(
+                    (entity_id, [(person_name, start_char, end_char)])
+                )
+                stats['persons'] += 1
+                stats['mentions'] += 1
+            for org_name, start_char, end_char in entities['organizations']:
+                entity_id = get_or_create_entity('organization', org_name)
+                entity_mentions_by_segment[segment_id].append(
+                    (entity_id, [(org_name, start_char, end_char)])
+                )
+                stats['organizations'] += 1
+                stats['mentions'] += 1
     
-    for segment in segments:
-        segment_id = segment['id']
-        text = segment['text'] or ''
-        
-        if not text.strip():
-            continue
-        
-        # Extract entities
-        entities = extractor.extract_all_entities(text, known_guests)
-        
-        # Process persons
-        for person_name, start_char, end_char in entities['persons']:
-            entity_id = get_or_create_entity('person', person_name)
-            entity_mentions_by_segment[segment_id].append((entity_id, [(person_name, start_char, end_char)]))
-            stats['persons'] += 1
-            stats['mentions'] += 1
-        
-        # Process organizations
-        for org_name, start_char, end_char in entities['organizations']:
-            entity_id = get_or_create_entity('organization', org_name)
-            entity_mentions_by_segment[segment_id].append((entity_id, [(org_name, start_char, end_char)]))
-            stats['organizations'] += 1
-            stats['mentions'] += 1
-    
-    # Insert all mentions
+    # Insert all mentions in a single batched call
+    all_mention_rows: List[Tuple[int, int, str, int, int]] = []
     for segment_id, entity_data in entity_mentions_by_segment.items():
         for entity_id, mentions in entity_data:
-            insert_entity_mentions(segment_id, entity_id, mentions)
+            for mention_text, start_char, end_char in mentions:
+                all_mention_rows.append(
+                    (entity_id, segment_id, mention_text, start_char, end_char)
+                )
+    insert_entity_mentions_bulk(all_mention_rows)
     
     # Update episode_entities aggregation
     update_episode_entity_aggregates(episode_id)

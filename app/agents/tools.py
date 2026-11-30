@@ -105,16 +105,32 @@ def read_app_logs(n_lines: int = 100) -> dict:
         return {"error": str(exc)}
 
 
+def _strip_sql_comments(sql: str) -> str:
+    """Remove -- line and /* block */ comments so they can't hide a statement."""
+    sql = re.sub(r"/\*.*?\*/", " ", sql, flags=re.DOTALL)
+    sql = re.sub(r"--[^\n]*", " ", sql)
+    return sql.strip()
+
+
 def query_database(sql: str) -> dict:
     """Run a read-only SELECT query against PostgreSQL. Only SELECT is allowed."""
-    normalized = sql.strip()
-    first_token = normalized.upper().split()[0] if normalized.split() else ""
+    normalized = _strip_sql_comments(sql)
+
+    # Checking only the first token was not enough: psycopg2 executes every
+    # statement in one execute(), so "SELECT 1; DELETE FROM feedback" passed the
+    # guard and ran the DELETE. Reject anything that isn't a single statement.
+    body = normalized.rstrip(";").strip()
+    if ";" in body:
+        return {"error": "Only a single SELECT statement is permitted."}
+
+    first_token = body.upper().split()[0] if body.split() else ""
     if first_token != "SELECT":
         return {"error": "Only SELECT queries are permitted. Received: " + first_token}
 
+    normalized = body
     # Inject LIMIT if not present to cap result size
     if "LIMIT" not in normalized.upper():
-        normalized = normalized.rstrip(";") + " LIMIT 100"
+        normalized = normalized + " LIMIT 100"
 
     try:
         from app.database import get_db_cursor

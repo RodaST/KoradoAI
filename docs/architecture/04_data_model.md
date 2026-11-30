@@ -16,8 +16,10 @@ entities (N) ←── entity_relationships (N) ──→ entities (N)
 entities (N) ←── episode_entities (N) ──→ episodes (N)
 topics (N)   ←── episode_topics (N) ──→ episodes (N)
 
-conversations (1) ──→ messages (N)   ← chat history (future use)
-feedback (N)                          ← thumbs up/down per answer
+users (1) ──→ conversations (N) ──→ messages (N)   ← per-user chat history
+users (1) ──→ invite_codes (N)                     ← signup without approval
+feedback (N)                          ← thumbs up/down per answer, attributed to a user
+query_traces (N)                      ← one row per answered question
 system_metrics (N)                    ← operational metrics
 ```
 
@@ -78,9 +80,15 @@ episodes (
 )
 ```
 
-**Key field:** `speaker_filtered` — when `TRUE`, the episode's segments contain only the guest speaker's content. When `FALSE`, all speakers are included. RAG queries with `korado_only=true` filter to `speaker_filtered = TRUE`.
+**Key field:** `speaker_filtered` — historically meant "segments contain only the guest speaker's content (after diarization)." In practice the column is set to `TRUE` unconditionally by `app/ingest.py` whether or not diarization actually ran (diarization is skipped when `HF_TOKEN` is unset).
 
-**Current issue:** `speaker_filtered` defaults to `FALSE` in the schema but is now hardcoded to `TRUE` in the ingestion code (recent fix). The schema default should also be changed to `TRUE` for consistency.
+**De facto meaning today:** "episode is ingested and eligible for RAG retrieval." RAG queries with `korado_only=true` filter on `speaker_filtered = TRUE`, so the flag currently acts as a binary ingested/not-ingested gate.
+
+**Future cleanup options** (tracked in `memory/project_ingest_pipeline_state.md`):
+1. Provision `HF_TOKEN`, re-ingest, and have the flag honestly reflect diarization state.
+2. Rename the column to `ingested_for_rag` and introduce a separate `diarized` flag.
+
+Do **not** flip existing rows to `FALSE` based on current diarization state — it would break retrieval for every already-ingested episode.
 
 ---
 
@@ -186,9 +194,12 @@ ALTER TABLE knowledge_facts ADD COLUMN verified_at TIMESTAMP;
 
 ---
 
-### `episode_summaries` (PROPOSED — NOT YET IMPLEMENTED)
+### `episode_summaries`
 
-Pre-computed per-episode summaries. This table does not exist yet and needs to be created.
+Pre-computed per-episode summaries. Created out-of-band by
+`scripts/migrations/20260405_add_summaries_traces.sql` for a long time, which
+meant a database built from Alembic alone never had it; migration
+`0008_users_auth_history` folded it (and `query_traces`) into the chain.
 
 ```sql
 CREATE TABLE episode_summaries (
@@ -303,21 +314,67 @@ CREATE INDEX idx_knowledge_facts_type_topic
 
 ---
 
+## Accounts and Chat History
+
+`conversations` and `messages` were declared in `init.sql` from the beginning but
+never read or written; migration `0008_users_auth_history` put them to work and
+retyped `conversations.user_id` from a placeholder `VARCHAR(100)` to a real FK.
+
+### `users`
+
+| Column | Notes |
+|---|---|
+| `email` | unique case-insensitively via `users_email_lower_idx` on `LOWER(email)` |
+| `password_hash` | argon2 |
+| `role` | `user` \| `admin` |
+| `status` | `pending` \| `approved` \| `blocked` — only `approved` may chat |
+| `invite_code_used`, `consent_at`, `approved_at`, `approved_by` | audit trail |
+
+New signups are `pending` until an admin approves them, or `approved` immediately
+when they present a valid `invite_codes.code`. This is the spend control: every
+answered question costs LLM credit.
+
+### `conversations` / `messages`
+
+A conversation belongs to one user and carries `title` (the first question,
+truncated) and `updated_at` for sidebar ordering. `messages` holds the full
+transcript with `sources` JSONB on assistant turns.
+
+Short-term memory still lives in Redis under `session:conv:{conversation_id}`
+(10 turns, 1 hour TTL); Postgres is the durable copy, and reopening a
+conversation after the TTL expires warms Redis back from it.
+
+### Attribution
+
+`feedback.user_id` and `feedback.conversation_id` are `ON DELETE SET NULL`, so
+deleting an account anonymizes its ratings rather than discarding the quality
+signal. `query_traces.user_id` is deliberately a plain integer, not an FK —
+traces are deleted outright on account deletion.
+
+---
+
 ## Data Retention and Cleanup
 
-Currently there is no data retention policy. Over time:
-- `system_metrics` will grow unboundedly
-- `feedback` will grow unboundedly
-- `ingestion_jobs` will grow with every ingestion attempt
+Over time these grow unboundedly:
+- `query_traces` — one row per question asked
+- `system_metrics`
+- `feedback`
+- `ingestion_jobs` — one row per ingestion attempt
 
 Recommended cron jobs:
 ```sql
+-- Keep query traces for 90 days (stated in the privacy notice)
+DELETE FROM query_traces WHERE created_at < NOW() - INTERVAL '90 days';
+
 -- Keep system_metrics for 90 days
 DELETE FROM system_metrics WHERE recorded_at < NOW() - INTERVAL '90 days';
 
 -- Keep failed job records for 30 days
 DELETE FROM ingestion_jobs WHERE status = 'failed' AND created_at < NOW() - INTERVAL '30 days';
 ```
+
+`make prune-traces` runs the first of these. Users delete their own conversations
+from the chat sidebar and their whole account from `/privacy.html`.
 
 ---
 

@@ -1,0 +1,308 @@
+<!DOCTYPE html>
+<html lang="hr" class="h-full">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Analitika — Mali Korado</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
+    <link rel="icon" type="image/svg+xml" href="/korado-mark.svg">
+    <link rel="stylesheet" href="/style.css">
+    <link rel="stylesheet" href="/chat.css">
+    <link rel="stylesheet" href="/admin-v3.css">
+    <style>
+        .bar-track { background: #f1f5f9; border-radius: 6px; height: 8px; overflow: hidden; }
+        .bar-fill { height: 100%; border-radius: 6px; transition: width 0.3s; }
+        .correction-card { border-left: 3px solid #f59e0b; }
+        .down-row:hover { background: #f9fafb; }
+        .pill { display:inline-block; padding:2px 8px; border-radius:9999px; font-size:0.7rem; font-weight:500; }
+        .pill-reason { background:#f3f4f6; color:#374151; }
+        .pill-intent { background:#f3f4f6; color:#374151; }
+        .pill-conf-high { background:#dcfce7; color:#166534; }
+        .pill-conf-med  { background:#fef9c3; color:#854d0e; }
+        .pill-conf-low  { background:#fee2e2; color:#991b1b; }
+    </style>
+</head>
+<body class="h-full">
+<div class="page-shell">
+
+    <aside id="appSidebar"></aside>
+    <script src="/shell.js"></script>
+
+    <div class="page-main">
+        <div class="page-header">
+            <div class="page-header-left">
+                <h2>Analitika</h2>
+                <p>Praćenje kvalitete odgovora i povratnih informacija</p>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center;">
+                <select id="rangeSelect" class="btn btn-ghost btn-sm" style="padding:6px 10px;">
+                    <option value="7">Zadnjih 7 dana</option>
+                    <option value="30" selected>Zadnjih 30 dana</option>
+                    <option value="90">Zadnjih 90 dana</option>
+                </select>
+                <button class="btn btn-ghost btn-sm" onclick="loadAnalytics()">
+                    <i class="fas fa-sync-alt"></i> Osvježi
+                </button>
+            </div>
+        </div>
+
+        <div class="page-body">
+            <div class="page-body-inner">
+
+                <!-- Top stat cards -->
+                <div class="stats-grid">
+                    <div class="stat-card">
+                        <div>
+                            <div class="stat-card-value" id="statQueries">—</div>
+                            <div class="stat-card-label">Upita</div>
+                        </div>
+                        <div class="stat-card-icon" style="background:#f3f4f6;color:#374151;"><i class="fas fa-message"></i></div>
+                    </div>
+                    <div class="stat-card">
+                        <div>
+                            <div class="stat-card-value" id="statUp">—</div>
+                            <div class="stat-card-label">👍 Dobri odgovori</div>
+                        </div>
+                        <div class="stat-card-icon" style="background:#f3f4f6;color:#374151;"><i class="fas fa-thumbs-up"></i></div>
+                    </div>
+                    <div class="stat-card">
+                        <div>
+                            <div class="stat-card-value" id="statDown">—</div>
+                            <div class="stat-card-label">👎 Loši odgovori</div>
+                        </div>
+                        <div class="stat-card-icon" style="background:#f3f4f6;color:#374151;"><i class="fas fa-thumbs-down"></i></div>
+                    </div>
+                    <div class="stat-card">
+                        <div>
+                            <div class="stat-card-value" id="statCorrections">—</div>
+                            <div class="stat-card-label">Korekcije korisnika</div>
+                        </div>
+                        <div class="stat-card-icon" style="background:#f3f4f6;color:#374151;"><i class="fas fa-pencil"></i></div>
+                    </div>
+                </div>
+
+                <!-- Two-column breakdowns -->
+                <div class="grid grid-cols-1 lg:grid-cols-2 gap-4 mt-4">
+                    <div class="card">
+                        <div class="card-header"><div class="card-header-left"><h3>Razlozi za 👎</h3><p>Što korisnici označavaju kao pogrešno</p></div></div>
+                        <div class="card-body"><div id="reasonsList" class="space-y-3"><div class="text-sm text-gray-400">Učitavam…</div></div></div>
+                    </div>
+                    <div class="card">
+                        <div class="card-header"><div class="card-header-left"><h3>Intent (tip upita)</h3><p>Kako sustav klasificira pitanja</p></div></div>
+                        <div class="card-body"><div id="intentsList" class="space-y-3"><div class="text-sm text-gray-400">Učitavam…</div></div></div>
+                    </div>
+                </div>
+
+                <div class="grid grid-cols-1 lg:grid-cols-2 gap-4 mt-4">
+                    <div class="card">
+                        <div class="card-header"><div class="card-header-left"><h3>Distribucija confidence-a</h3><p>Samoprocjena sustava — da li laže?</p></div></div>
+                        <div class="card-body"><div id="confList" class="space-y-3"><div class="text-sm text-gray-400">Učitavam…</div></div></div>
+                    </div>
+                    <div class="card">
+                        <div class="card-header"><div class="card-header-left"><h3>Upiti po danu</h3><p>Dnevna aktivnost</p></div></div>
+                        <div class="card-body"><div id="dailyList" class="space-y-1"><div class="text-sm text-gray-400">Učitavam…</div></div></div>
+                    </div>
+                </div>
+
+                <!-- Top failing questions -->
+                <div class="card mt-4">
+                    <div class="card-header">
+                        <div class="card-header-left">
+                            <h3>Top pitanja s negativnom ocjenom</h3>
+                            <p>Na čemu treba raditi prvo</p>
+                        </div>
+                    </div>
+                    <div class="card-body">
+                        <div id="failingTable" class="overflow-x-auto">
+                            <div class="text-sm text-gray-400">Učitavam…</div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Corrections (goldmine) -->
+                <div class="card mt-4">
+                    <div class="card-header">
+                        <div class="card-header-left">
+                            <h3><i class="fas fa-gem text-amber-500 mr-1"></i>Korekcije korisnika</h3>
+                            <p>Točni odgovori koje su korisnici sami dali — sirovi materijal za fine-tuning</p>
+                        </div>
+                    </div>
+                    <div class="card-body">
+                        <div id="correctionsList" class="space-y-3">
+                            <div class="text-sm text-gray-400">Učitavam…</div>
+                        </div>
+                    </div>
+                </div>
+
+            </div>
+        </div>
+    </div>
+</div>
+
+<script>
+const REASON_LABELS = {
+    too_short: 'Prekratko',
+    off_topic: 'Van teme',
+    generic: 'Preopćenito',
+    wrong_source: 'Krivi izvor',
+    factually_wrong: 'Netočno',
+    cyrillic: 'Ćirilica',
+    correction: 'Imam točan odgovor',
+    other: 'Drugo',
+};
+
+function escapeHtml(s) {
+    if (s == null) return '';
+    return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function fmtDate(iso) {
+    if (!iso) return '';
+    try {
+        const d = new Date(iso);
+        return d.toLocaleString('hr-HR', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+    } catch { return iso; }
+}
+
+function renderBarList(containerId, rows, totalKey, labelFn, color) {
+    const el = document.getElementById(containerId);
+    if (!rows || rows.length === 0) { el.innerHTML = '<div class="text-sm text-gray-400">Nema podataka</div>'; return; }
+    const total = rows.reduce((a, r) => a + (r.count || r.queries || 0), 0) || 1;
+    el.innerHTML = rows.map(r => {
+        const n = r.count || r.queries || 0;
+        const pct = Math.round(100 * n / total);
+        return `
+        <div>
+            <div class="flex items-center justify-between text-sm mb-1">
+                <span class="text-gray-700">${labelFn(r)}</span>
+                <span class="text-gray-500 tabular-nums">${n} · ${pct}%</span>
+            </div>
+            <div class="bar-track"><div class="bar-fill" style="width:${pct}%;background:${color};"></div></div>
+        </div>`;
+    }).join('');
+}
+
+function renderDaily(rows) {
+    const el = document.getElementById('dailyList');
+    if (!rows || rows.length === 0) { el.innerHTML = '<div class="text-sm text-gray-400">Nema podataka</div>'; return; }
+    const maxN = Math.max(...rows.map(r => r.queries), 1);
+    el.innerHTML = rows.map(r => {
+        const pct = Math.round(100 * r.queries / maxN);
+        return `
+        <div class="flex items-center gap-2 text-xs">
+            <span class="text-gray-500 w-20 tabular-nums">${r.day}</span>
+            <div class="bar-track flex-1"><div class="bar-fill" style="width:${pct}%;background:#6b7280;"></div></div>
+            <span class="text-gray-700 tabular-nums w-8 text-right">${r.queries}</span>
+        </div>`;
+    }).join('');
+}
+
+function renderFailing(rows) {
+    const el = document.getElementById('failingTable');
+    if (!rows || rows.length === 0) { el.innerHTML = '<div class="text-sm text-gray-400">Nema negativno ocijenjenih pitanja u ovom razdoblju 🎉</div>'; return; }
+    el.innerHTML = `
+        <table class="min-w-full text-sm">
+            <thead>
+                <tr class="text-left text-gray-500 border-b border-gray-200">
+                    <th class="py-2 pr-3">#</th>
+                    <th class="py-2 pr-3">Pitanje</th>
+                    <th class="py-2 pr-3">👎</th>
+                    <th class="py-2 pr-3">Razlozi</th>
+                    <th class="py-2 pr-3">Zadnji put</th>
+                </tr>
+            </thead>
+            <tbody>
+                ${rows.map((r, i) => `
+                    <tr class="down-row border-b border-gray-100">
+                        <td class="py-2 pr-3 text-gray-400 tabular-nums">${i+1}</td>
+                        <td class="py-2 pr-3 text-gray-800">${escapeHtml(r.question)}</td>
+                        <td class="py-2 pr-3 tabular-nums text-red-600 font-medium">${r.down_count}</td>
+                        <td class="py-2 pr-3">${(r.reasons || '').split(', ').filter(Boolean).map(t => `<span class="pill pill-reason mr-1">${REASON_LABELS[t] || t}</span>`).join('')}</td>
+                        <td class="py-2 pr-3 text-gray-500 whitespace-nowrap">${fmtDate(r.last_at)}</td>
+                    </tr>
+                `).join('')}
+            </tbody>
+        </table>
+    `;
+}
+
+function renderCorrections(rows) {
+    const el = document.getElementById('correctionsList');
+    if (!rows || rows.length === 0) {
+        el.innerHTML = '<div class="text-sm text-gray-400">Nitko još nije predložio točan odgovor.</div>';
+        return;
+    }
+    el.innerHTML = rows.map(r => {
+        const confPill = r.confidence
+            ? (r.confidence.startsWith('jako utemeljeno')
+                ? `<span class="pill pill-conf-high">${escapeHtml(r.confidence)}</span>`
+                : r.confidence.startsWith('slabo')
+                    ? `<span class="pill pill-conf-low">${escapeHtml(r.confidence)}</span>`
+                    : `<span class="pill pill-conf-med">${escapeHtml(r.confidence)}</span>`)
+            : '';
+        return `
+        <div class="correction-card p-3 rounded-md bg-amber-50/30 border border-amber-100">
+            <div class="flex items-center justify-between text-xs text-gray-500 mb-1.5">
+                <div class="flex items-center gap-1.5 flex-wrap">
+                    ${r.intent ? `<span class="pill pill-intent">${escapeHtml(r.intent)}</span>` : ''}
+                    ${r.reason_tag ? `<span class="pill pill-reason">${REASON_LABELS[r.reason_tag] || r.reason_tag}</span>` : ''}
+                    ${confPill}
+                    ${r.top_sim != null ? `<span class="text-gray-400">sim=${Number(r.top_sim).toFixed(3)}</span>` : ''}
+                </div>
+                <span>${fmtDate(r.created_at)}</span>
+            </div>
+            <div class="text-sm font-medium text-gray-800 mb-1"><i class="fas fa-question-circle text-gray-400 mr-1"></i>${escapeHtml(r.question)}</div>
+            <div class="text-xs text-gray-500 mb-1.5 italic"><i class="fas fa-robot mr-1"></i>${escapeHtml(r.answer)}${r.answer && r.answer.length >= 400 ? '…' : ''}</div>
+            <div class="text-sm text-amber-900 bg-white p-2 rounded border border-amber-200"><i class="fas fa-pencil text-amber-600 mr-1"></i><strong>Korekcija:</strong> ${escapeHtml(r.correction)}</div>
+        </div>`;
+    }).join('');
+}
+
+async function loadAnalytics() {
+    const days = document.getElementById('rangeSelect').value;
+    try {
+        const resp = await fetch(`/admin/analytics?days=${days}`);
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const data = await resp.json();
+
+        document.getElementById('statQueries').textContent = (data.volume?.total_queries ?? 0).toLocaleString('hr-HR');
+        document.getElementById('statUp').textContent = (data.ratings?.up ?? 0).toLocaleString('hr-HR');
+        document.getElementById('statDown').textContent = (data.ratings?.down ?? 0).toLocaleString('hr-HR');
+        document.getElementById('statCorrections').textContent = (data.corrections?.length ?? 0).toLocaleString('hr-HR');
+
+        renderBarList('reasonsList', data.reasons, 'count', r => REASON_LABELS[r.reason] || r.reason, '#6b7280');
+        renderBarList('intentsList', data.intents, 'count', r => r.intent, '#6b7280');
+        renderBarList('confList', data.confidence_dist, 'count', r => r.bucket, r => '#6b7280');
+
+        const confEl = document.getElementById('confList');
+        if (data.confidence_dist && data.confidence_dist.length) {
+            const total = data.confidence_dist.reduce((a, r) => a + r.count, 0) || 1;
+            confEl.innerHTML = data.confidence_dist.map(r => {
+                const pct = Math.round(100 * r.count / total);
+                const color = r.bucket.startsWith('jako') ? '#16a34a' : r.bucket.startsWith('slabo') ? '#ef4444' : '#f59e0b';
+                return `
+                <div>
+                    <div class="flex items-center justify-between text-sm mb-1">
+                        <span class="text-gray-700">${escapeHtml(r.bucket)}</span>
+                        <span class="text-gray-500 tabular-nums">${r.count} · ${pct}%</span>
+                    </div>
+                    <div class="bar-track"><div class="bar-fill" style="width:${pct}%;background:${color};"></div></div>
+                </div>`;
+            }).join('');
+        }
+
+        renderDaily(data.daily);
+        renderFailing(data.top_failing);
+        renderCorrections(data.corrections);
+    } catch (e) {
+        console.error('Analytics load error:', e);
+        document.getElementById('failingTable').innerHTML = `<div class="text-sm text-red-600">Greška: ${escapeHtml(e.message)}</div>`;
+    }
+}
+
+document.getElementById('rangeSelect').addEventListener('change', loadAnalytics);
+loadAnalytics();
+</script>
+</body>
+</html>

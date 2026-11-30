@@ -6,28 +6,48 @@ import os
 import logging
 from contextlib import contextmanager
 from typing import Optional, List, Dict, Any
+from urllib.parse import quote_plus
 import psycopg2
 from psycopg2.extras import RealDictCursor, execute_values
-from psycopg2.pool import SimpleConnectionPool
+from psycopg2.pool import ThreadedConnectionPool
 
 logger = logging.getLogger(__name__)
 
-# Connection pool for reusing connections
-_pool: Optional[SimpleConnectionPool] = None
+# Connection pool for reusing connections.
+# ThreadedConnectionPool (not Simple): FastAPI runs sync endpoints in a thread
+# pool and ask_streaming spawns a thread per request, so getconn/putconn must
+# be safe under concurrent access.
+_pool: Optional[ThreadedConnectionPool] = None
 
 def get_database_url() -> str:
-    """Get PostgreSQL connection URL from environment."""
-    return os.getenv(
-        "DATABASE_URL",
-        "postgresql://korado:korado_secure_password@localhost:5432/korado"
-    )
+    """Get PostgreSQL connection URL from environment.
+
+    Assembled from parts when DATABASE_URL is absent (host scripts). There is
+    deliberately no default password: a shared literal in the source is a
+    credential everyone who ever read the repo already knows.
+    """
+    url = os.getenv("DATABASE_URL")
+    if url:
+        return url
+
+    password = os.getenv("POSTGRES_PASSWORD")
+    if not password:
+        raise RuntimeError(
+            "Set DATABASE_URL, or POSTGRES_PASSWORD to assemble one from "
+            "POSTGRES_USER/HOST/PORT/DB."
+        )
+    user = os.getenv("POSTGRES_USER", "korado")
+    host = os.getenv("POSTGRES_HOST", "localhost")
+    port = os.getenv("POSTGRES_PORT", "5432")
+    name = os.getenv("POSTGRES_DB", "korado")
+    return f"postgresql://{user}:{quote_plus(password)}@{host}:{port}/{name}"
 
 def init_connection_pool(minconn=2, maxconn=10):
     """Initialize the connection pool."""
     global _pool
     if _pool is None:
         database_url = get_database_url()
-        _pool = SimpleConnectionPool(minconn, maxconn, database_url)
+        _pool = ThreadedConnectionPool(minconn, maxconn, database_url)
         logger.info(f"Database connection pool initialized (min={minconn}, max={maxconn})")
 
 def get_connection():
@@ -67,15 +87,43 @@ def get_db_cursor(dict_cursor=True):
         return_connection(conn)
 
 @contextmanager
-def atomic_transaction(conn):
-    """Ensure atomic operations with automatic rollback on error."""
+def transaction(dict_cursor=True):
+    """Yield a cursor where all executed statements form ONE transaction.
+
+    Replaces the old `atomic_transaction(conn)` pattern, which was broken in
+    two ways: callers obtained a connection via get_connection() that was never
+    returned to the pool (leak — the pool exhausted after ~10 uses), and the
+    statements inside the block ran through get_db_cursor() on a *different*
+    pooled connection that committed independently, so the outer transaction
+    wrapped nothing. Here every statement runs on the same connection; commit
+    on success, rollback on error, connection always returned to the pool.
+
+    Multi-statement helpers (delete_episode_data, insert_segments_batch, ...)
+    accept an optional `cur` so they can participate in an enclosing transaction.
+    """
+    conn = get_connection()
+    cursor_factory = RealDictCursor if dict_cursor else None
     try:
-        yield conn
+        with conn.cursor(cursor_factory=cursor_factory) as cur:
+            yield cur
         conn.commit()
     except Exception as e:
         conn.rollback()
         logger.error(f"Transaction failed, rolled back: {e}")
         raise
+    finally:
+        return_connection(conn)
+
+
+@contextmanager
+def _use_cursor(cur=None, dict_cursor=True):
+    """Run on the caller-provided cursor (joining its transaction) or open a
+    standalone auto-commit cursor when none is given."""
+    if cur is not None:
+        yield cur
+    else:
+        with get_db_cursor(dict_cursor=dict_cursor) as c:
+            yield c
 
 # Episode management functions
 
@@ -130,31 +178,44 @@ def update_episode_status(
     status: str,
     error_message: str = None,
     guest_speaker_id: str = None,
-    speaker_filtered: bool = None
+    speaker_filtered: bool = None,
+    diarization_applied: bool = None,
+    cur=None
 ):
-    """Update episode processing status."""
-    with get_db_cursor() as cur:
+    """Update episode processing status.
+
+    `speaker_filtered` is an eligibility flag ("ingested / available for
+    korado_only retrieval"). `diarization_applied` is the honest record of
+    whether pyannote diarization actually ran and filtered host speech — keep
+    them distinct so retrieval doesn't break when diarization is only available
+    for some episodes (see migration 0006_diarization_applied).
+    """
+    with _use_cursor(cur) as cur:
         fields = ["status = %s"]
         params = [status]
-        
+
         if status == 'processing':
             fields.append("processing_started_at = NOW()")
         elif status in ('completed', 'failed'):
             fields.append("processing_completed_at = NOW()")
             fields.append("processing_duration_seconds = EXTRACT(EPOCH FROM (NOW() - processing_started_at))")
-        
+
         if error_message:
             fields.append("error_message = %s")
             params.append(error_message)
-        
+
         if guest_speaker_id:
             fields.append("guest_speaker_id = %s")
             params.append(guest_speaker_id)
-        
+
         if speaker_filtered is not None:
             fields.append("speaker_filtered = %s")
             params.append(speaker_filtered)
-        
+
+        if diarization_applied is not None:
+            fields.append("diarization_applied = %s")
+            params.append(diarization_applied)
+
         params.append(episode_id)
         
         cur.execute(f"""
@@ -163,26 +224,21 @@ def update_episode_status(
             WHERE id = %s
         """, params)
 
-def delete_episode_data(episode_id: int):
-    """Delete all data for an episode (segments, QA pairs, jobs).
-    
-    Uses CASCADE delete, so just deleting the episode is enough.
-    """
-    with get_db_cursor() as cur:
-        # Delete segments (will cascade to nothing currently)
+def delete_episode_data(episode_id: int, cur=None):
+    """Delete all data for an episode (segments, chunks, QA pairs, jobs)."""
+    with _use_cursor(cur) as cur:
+        cur.execute("DELETE FROM segment_chunks WHERE episode_id = %s", (episode_id,))
         cur.execute("DELETE FROM segments WHERE episode_id = %s", (episode_id,))
-        # Delete QA pairs
         cur.execute("DELETE FROM qa_pairs WHERE episode_id = %s", (episode_id,))
-        # Delete jobs
         cur.execute("DELETE FROM ingestion_jobs WHERE episode_id = %s", (episode_id,))
         logger.info(f"Deleted all data for episode {episode_id}")
 
-def insert_segments_batch(episode_id: int, segments: List[Dict]):
+def insert_segments_batch(episode_id: int, segments: List[Dict], cur=None):
     """Insert multiple segments efficiently."""
     if not segments:
         return
-    
-    with get_db_cursor(dict_cursor=False) as cur:
+
+    with _use_cursor(cur, dict_cursor=False) as cur:
         values = [
             (
                 episode_id,
@@ -207,31 +263,33 @@ def insert_segments_batch(episode_id: int, segments: List[Dict]):
         
         logger.info(f"Inserted {len(segments)} segments for episode {episode_id}")
 
-def insert_qa_pairs_batch(episode_id: int, qa_pairs: List[Dict]):
+def insert_qa_pairs_batch(episode_id: int, qa_pairs: List[Dict], cur=None):
     """Insert multiple Q&A pairs efficiently."""
     if not qa_pairs:
         return
 
     import hashlib
+    from .text_utils import to_latin
 
-    with get_db_cursor(dict_cursor=False) as cur:
-        values = [
-            (
+    with _use_cursor(cur, dict_cursor=False) as cur:
+        values = []
+        for qa in qa_pairs:
+            q = to_latin(qa.get('question', '') or '')
+            a = to_latin(qa.get('answer', '') or '')
+            values.append((
                 episode_id,
-                qa.get('question', ''),
-                qa.get('answer', ''),
+                q,
+                a,
+                qa.get('a_start'),
                 qa.get('confidence', 0.0),
-                # Deterministic fingerprint for idempotency within an episode
                 hashlib.sha1(
-                    (f"{episode_id}|{(qa.get('question','') or '').strip()}|{(qa.get('answer','') or '').strip()}")
+                    f"{episode_id}|{q.strip()}|{a.strip()}"
                     .encode("utf-8", errors="ignore")
                 ).hexdigest()
-            )
-            for qa in qa_pairs
-        ]
+            ))
         
         execute_values(cur, """
-            INSERT INTO qa_pairs (episode_id, question, answer, confidence, qa_fingerprint)
+            INSERT INTO qa_pairs (episode_id, question, answer, start_time, confidence, qa_fingerprint)
             VALUES %s
             ON CONFLICT (episode_id, qa_fingerprint) DO NOTHING
         """, values)

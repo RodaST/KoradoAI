@@ -81,14 +81,8 @@ Vrati SAMO JSON:
 {{"faithfulness": 0.0, "answer_relevance": 0.0, "context_recall": 0.0, "reasoning": "..."}}"""
 
     try:
-        import anthropic as _anthropic
-        client = _anthropic.Anthropic(api_key=api_key)
-        msg = client.messages.create(
-            model=os.getenv("ANTHROPIC_MODEL", "claude-haiku-4-5-20251001"),
-            max_tokens=256,
-            messages=[{"role": "user", "content": prompt}],
-        )
-        raw = msg.content[0].text.strip()
+        from . import llm
+        raw = llm.complete(prompt, max_tokens=1500, effort="low")
         # Extract JSON from response
         import re
         match = re.search(r'\{.*\}', raw, re.DOTALL)

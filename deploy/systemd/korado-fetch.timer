@@ -1,0 +1,9 @@
+[Unit]
+Description=Korado — srijedom u 08:00
+
+[Timer]
+OnCalendar=Wed *-*-* 08:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

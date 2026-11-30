@@ -21,11 +21,17 @@ from prometheus_client import Counter, Histogram
 logger = logging.getLogger("korado.worker")
 
 def _flush_answer_cache():
-    """Delete all cached RAG answers so fresh queries use the updated index."""
+    """Delete all cached RAG answers so fresh queries use the updated index.
+
+    Matches every answer-cache version namespace (qa:v2:, qa:v3:, ...). The cache
+    key version in rag._build_cache_key is bumped whenever answer semantics change;
+    a fixed pattern here silently went stale (v2 vs v3) and left reindexed answers
+    served from an outdated cache. The `qa:v*` glob keeps this self-healing.
+    """
     try:
         redis_url = os.getenv("REDIS_URL", "redis://localhost:6379/0")
         r = Redis.from_url(redis_url)
-        keys = r.keys("qa:v2:*")
+        keys = r.keys("qa:v*")
         if keys:
             r.delete(*keys)
             logger.info("Flushed %d cached answers after ingestion", len(keys))
@@ -53,6 +59,8 @@ def enqueue_ingest_all_mp3s_and_index():
         ingest_mod.ingest_all_mp3s()
         status.set_phase("indexing", percent=90)
         rag_mod.build_index()
+        status.set_phase("segment_indexing", percent=95)
+        rag_mod.build_segment_index()
         _flush_answer_cache()
         status.done(ok=True, message="mp3 ingest+index complete")
         WORKER_JOB_SUCCEEDED.labels(job=job_label).inc()
@@ -72,7 +80,7 @@ def enqueue_ingest_single_mp3_and_index(mp3_path: str):
     start = time.time()
     try:
         status.set_phase("starting", percent=1)
-        ingest_mod.ingest_single_mp3(
+        result = ingest_mod.ingest_single_mp3(
             Path(mp3_path),
             whisper_model=os.getenv("WHISPER_MODEL","large-v3"),
             device=os.getenv("WHISPER_DEVICE","auto"),
@@ -80,6 +88,8 @@ def enqueue_ingest_single_mp3_and_index(mp3_path: str):
         )
         status.set_phase("indexing", percent=90)
         rag_mod.build_index()
+        status.set_phase("segment_indexing", percent=95)
+        rag_mod.build_segment_index(episode_id=result.get("episode_db_id"))
         _flush_answer_cache()
         status.done(ok=True, message="mp3 ingest+index complete")
         WORKER_JOB_SUCCEEDED.labels(job=job_label).inc()

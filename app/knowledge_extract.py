@@ -18,7 +18,7 @@ import re
 import logging
 from typing import List, Dict
 
-from .database import get_db_cursor, get_connection, atomic_transaction
+from .database import get_db_cursor, transaction
 
 logger = logging.getLogger("korado.knowledge_extract")
 
@@ -37,10 +37,11 @@ Za svaku činjenicu odredi:
 - "topic": kratka tema (1-4 riječi, npr. "poduzetništvo", "obitelj", "tehnologija")
 - "statement": jasna rečenica u PRVOM LICU koja opisuje što {guest_name} misli/radi/vjeruje (npr. "Smatram da je fokus ključan za uspjeh", "Vjerujem da...")
 - "confidence": "high" ako je eksplicitno izrečeno, "medium" ako se može zaključiti, "low" ako je nejasno
-- "source_text": kratki citat iz transkripta koji podupire ovu činjenicu (max 100 znakova)
+- "source_text": DOSLOVNI citat iz transkripta, riječ po riječ, koji podupire ovu činjenicu (max 150 znakova) — mora biti ono što je rekao {guest_name}
+- "start": broj sekundi iz oznake [123s] ispred odlomka u kojem je citat
 
 PRAVILA:
-1. Izvlači SAMO činjenice o gostu {guest_name}, ne o voditelju
+1. Izvlači SAMO ono što je rekao gost {guest_name}. Kad tekst ima oznake VODITELJ: i KORADO:, koristi samo dijelove iza KORADO:. Pitanja, tvrdnje i iskustva voditelja NISU {guest_name}ove činjenice (npr. ako voditelj kaže "Korado, ti si išao u…", to nije izjava gosta dok je gost ne potvrdi).
 2. Svaka činjenica mora biti smislena sama po sebi
 3. Ne izmišljaj — samo ono što je u tekstu
 4. Ako nema jasnih činjenica, vrati prazan niz
@@ -49,9 +50,16 @@ TRANSKRIPT:
 {text}
 
 Vrati JSON array (samo JSON, bez objašnjenja):
-[{{"fact_type": "...", "topic": "...", "statement": "...", "confidence": "...", "source_text": "..."}}]
+[{{"fact_type": "...", "topic": "...", "statement": "...", "confidence": "...", "source_text": "...", "start": 0}}]
 
 Ako nema činjenica: []"""
+
+
+def _num(v):
+    try:
+        return float(v) if v is not None and str(v).strip() != "" else None
+    except (TypeError, ValueError):
+        return None
 
 
 def _extract_facts_with_claude(text: str) -> List[Dict]:
@@ -60,15 +68,9 @@ def _extract_facts_with_claude(text: str) -> List[Dict]:
     if not api_key:
         return []
     try:
-        import anthropic as _anthropic
-        client = _anthropic.Anthropic(api_key=api_key)
-        msg = client.messages.create(
-            model=os.getenv("ANTHROPIC_MODEL", "claude-haiku-4-5-20251001"),
-            max_tokens=1024,
-            system=_EXTRACT_SYSTEM,
-            messages=[{"role": "user", "content": _build_extract_prompt(text, GUEST_NAME)}],
-        )
-        raw = msg.content[0].text.strip()
+        from . import llm
+        raw = llm.complete(_build_extract_prompt(text, GUEST_NAME), _EXTRACT_SYSTEM,
+                           max_tokens=4000, effort="low")
         match = re.search(r'\[.*\]', raw, re.DOTALL)
         if not match:
             return []
@@ -89,6 +91,7 @@ def _extract_facts_with_claude(text: str) -> List[Dict]:
                 "statement": item["statement"][:500],
                 "confidence": item.get("confidence", "medium"),
                 "source_text": item.get("source_text", "")[:200],
+                "start": _num(item.get("start")),
             })
         return valid
     except Exception as e:
@@ -133,25 +136,25 @@ def _insert_facts_batch(episode_id: int, facts: List[Dict]):
     """Insert extracted facts into the database."""
     if not facts:
         return
-    conn = get_connection()
-    with atomic_transaction(conn):
-        with get_db_cursor() as cur:
-            for fact in facts:
-                embedding = fact.get("embedding")
-                cur.execute("""
-                    INSERT INTO knowledge_facts
-                        (episode_id, fact_type, topic, statement, source_text, confidence, embedding)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s)
-                    ON CONFLICT DO NOTHING
-                """, (
-                    episode_id,
-                    fact["fact_type"],
-                    fact["topic"],
-                    fact["statement"],
-                    fact.get("source_text", ""),
-                    fact.get("confidence", "medium"),
-                    embedding,
-                ))
+    from .text_utils import to_latin
+    with transaction() as cur:
+        for fact in facts:
+            embedding = fact.get("embedding")
+            cur.execute("""
+                INSERT INTO knowledge_facts
+                    (episode_id, fact_type, topic, statement, source_text, confidence, embedding, start_time)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT DO NOTHING
+            """, (
+                episode_id,
+                fact["fact_type"],
+                to_latin(fact["topic"]),
+                to_latin(fact["statement"]),
+                to_latin(fact.get("source_text", "")),
+                fact.get("confidence", "medium"),
+                embedding,
+                fact.get("start"),
+            ))
 
 
 def extract_knowledge_for_episode(episode_id: int) -> int:
@@ -165,7 +168,7 @@ def extract_knowledge_for_episode(episode_id: int) -> int:
     try:
         with get_db_cursor() as cur:
             cur.execute("""
-                SELECT start_time, end_time, text
+                SELECT start_time, end_time, COALESCE(labeled_text, text) AS text
                 FROM segments
                 WHERE episode_id = %s
                 ORDER BY start_time ASC
@@ -187,7 +190,7 @@ def extract_knowledge_for_episode(episode_id: int) -> int:
     all_facts = []
     for i in range(0, len(eligible), batch_size):
         batch = eligible[i:i + batch_size]
-        combined = "\n\n".join((r["text"] or "").strip() for r in batch)
+        combined = "\n\n".join(f"[{float(r['start_time']):.0f}s] {(r['text'] or '').strip()}" for r in batch)
         facts = _extract_facts_with_claude(combined)
         all_facts.extend(facts)
         logger.info("Batch %d/%d: %d facts extracted",

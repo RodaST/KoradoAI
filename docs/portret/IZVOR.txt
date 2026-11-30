@@ -1,0 +1,22 @@
+Portret na prijavi (app/static/portret.json) — od 30. 11. 2026.
+Izvor: https://commons.wikimedia.org/wiki/File:Medjunarodni_sajam_novih_tehnologija_Korado_Korlevic.jpg
+Autor: Roberta F. · Licenca: CC BY-SA 3.0 (https://creativecommons.org/licenses/by-sa/3.0/) · snimljeno 16. 4. 2008., preuzeto 29. 11. 2026.
+Prerada (točke portreta) dijeli istu licencu (CC BY-SA 3.0); potpis autora je u podnožju login.html i register.html.
+Naredba: python3 scripts/portret_zvijezde.py docs/portret/korado_2008.jpg --izrez 200,235,495,604 --izjednaci --raster 130 --fokus 0.55 --rubovi 0.5 --gama 1.8 --prag 0.14
+
+Ranija inačica (zamijenjena): docs/portret/korado_2000.jpg, https://commons.wikimedia.org/wiki/File:Korado_Korlevic_2000.jpg,
+javno vlasništvo (Public domain), foto Rino Gropuzzo.
+
+30. 11. 2026. — obje inačice spremne (iste postavke: --izjednaci --raster 130 --fokus 0.55 --rubovi 0.5 --gama 1.8 --prag 0.14),
+potpis autora je u samoj datoteci (polje "potpis") i prijava ga sama prikazuje:
+  docs/portret/portret_2008.json  (sajam 2008., Roberta F., CC BY-SA 3.0; izrez 200,235,495,604)
+  docs/portret/portret_2000.json  (2000., Rino Gropuzzo, javno vlasništvo; izrez 215,345,495,695)
+Prebacivanje: cp docs/portret/portret_<godina>.json app/static/portret.json  (+ docker cp u korado-web-1 dok slika nije ponovno izgrađena)
+Trenutno postavljeno: 2008. (2000. odbijena 30. 11.; treća s Commonsa, SFeraKon 2013., neupotrebljiva: lice iz profila, gleda dolje)
+
+30. 11. 2026. — PROBA s dva lica (Korado i Elvis Mileta), SAMO LOKALNO u kontejneru, nije u repou:
+kadrovi s YouTube kanala „Explora | HRT” (autorsko pravo HRT-a, bez dopuštenja za objavu):
+  Korado: youtube.com/watch?v=firgP1AgCGM (maxresdefault.jpg), --izrez 151,112,321,324
+  Elvis:  youtube.com/watch?v=valMgmN1tXA (maxresdefault.jpg), --izrez 970,85,1140,297
+  obje: --raster 120 --fokus 0.5 --rubovi 0.3 --gama 3.0 --prag 0.12 (sitnije zvijezde: cosmos.js r = cell × 0,2), pa --spoji korado.json elvis.json
+Prije objave treba dopuštenje HRT-a ili vlastite fotografije; app/static/portret.json u repou ostaje Korado 2008.

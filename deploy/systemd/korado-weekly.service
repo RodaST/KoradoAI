@@ -1,0 +1,7 @@
+[Unit]
+Description=Korado — tjedni izvještaj i provjera kvalitete
+
+[Service]
+Type=oneshot
+ExecStart=/home/roda/Desktop/korado/scripts/weekly.sh
+TimeoutStartSec=3600

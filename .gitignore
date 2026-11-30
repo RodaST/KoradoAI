@@ -1,6 +1,9 @@
 # Environment & secrets
 .env
 *.env
+# `*.env` matches files *ending* in .env — these suffixed variants need naming
+.env.*
+!.env.example
 cookies.txt
 
 # Data (audio, transcripts — too large for git)
@@ -30,3 +33,15 @@ backup_*/
 # Logs
 *.log
 .claude/
+
+# Monitoring secret (generated, see docs/DEPLOY.md)
+monitoring/admin_token
+
+# Build log (transient)
+build.log
+
+# One-time admin credentials handout (delete after you change the password)
+.admin-credentials.txt
+
+# Database backups (contain user data — keep out of git)
+backups/

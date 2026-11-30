@@ -1,0 +1,7 @@
+[Unit]
+Description=Korado — dohvat novih emisija Explore
+
+[Service]
+Type=oneshot
+ExecStart=/home/roda/Desktop/korado/scripts/fetch.sh
+TimeoutStartSec=1800

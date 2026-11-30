@@ -1,0 +1,10 @@
+[Unit]
+Description=Korado — provjera svakih 15 minuta
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=15min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

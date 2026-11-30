@@ -13,10 +13,10 @@ from .database import (
     insert_segments_batch,
     insert_qa_pairs_batch,
     delete_episode_data,
-    atomic_transaction,
-    get_connection,
+    transaction,
     get_db_cursor
 )
+from .text_utils import to_latin
 from difflib import SequenceMatcher
 
 # logger setup (only configure basic logging if no handler configured by the app)
@@ -194,6 +194,20 @@ def extract_mp3_metadata(mp3_path: Path) -> dict:
         "vtt_path": None
     }
 
+def _store_audio_url(episode_db_id: int, mp3_name: str) -> None:
+    """Public HRT mp3 URL for this file, from the map scripts/fetch_episodes.py
+    writes (data/audio_urls.json). Source links play from it after the local
+    file is deleted. Best effort: a missing map or entry changes nothing."""
+    try:
+        urls = json.loads((DATA_DIR / "audio_urls.json").read_text(encoding="utf-8"))
+        url = urls.get(mp3_name)
+        if url and url.startswith("https://"):
+            with get_db_cursor() as cur:
+                cur.execute("UPDATE episodes SET audio_url = %s WHERE id = %s", (url, episode_db_id))
+    except Exception as e:
+        logger.debug("audio_url not stored for %s: %s", mp3_name, e)
+
+
 def ingest_single_mp3(
     mp3_path: Path, 
     whisper_model: str, 
@@ -225,6 +239,7 @@ def ingest_single_mp3(
             duration_seconds=duration
         )
         update_episode_status(episode_db_id, "processing")
+        _store_audio_url(episode_db_id, mp3_path.name)
     except Exception as e:
         logger.error(f"Failed to create episode record: {e}")
         status.set_phase("error", percent=0, message=f"Database error: {e}")
@@ -276,7 +291,10 @@ def ingest_single_mp3(
         raise
 
     # Step 3: Filter by speaker (if diarization succeeded)
+    # diarization_applied is the HONEST record of whether host speech was actually
+    # removed — it stays False unless pyannote ran AND filtering succeeded.
     original_segment_count = len(segments)
+    diarization_applied = False
     if diarization_segments and identified_guest:
         status.set_phase("filtering_speaker", percent=88)
         logger.info(f"Filtering segments for guest speaker: {identified_guest}")
@@ -284,6 +302,7 @@ def ingest_single_mp3(
             from .diarize import filter_segments_by_speaker
             segments = filter_segments_by_speaker(segments, diarization_segments, identified_guest)
             logger.info(f"Kept {len(segments)}/{original_segment_count} segments from guest")
+            diarization_applied = True
         except Exception as e:
             logger.warning(f"Speaker filtering failed: {e}. Using all segments.")
 
@@ -312,21 +331,30 @@ def ingest_single_mp3(
     # Step 6: Store in PostgreSQL
     status.set_phase("writing_db", percent=93)
     try:
-        conn = get_connection()
-        with atomic_transaction(conn):
+        # Single real transaction (shared cursor): delete + insert + status
+        # commit or roll back together, so a crash mid-write can no longer
+        # leave the episode stripped of its old data with nothing inserted.
+        with transaction() as cur:
             # Delete old data for idempotent reprocessing
-            delete_episode_data(episode_db_id)
-            
+            delete_episode_data(episode_db_id, cur=cur)
+
             # Insert segments
             if segments:
-                insert_segments_batch(episode_db_id, segments)
-            
-            # Mark as processing — full "completed" status set at end of pipeline
+                insert_segments_batch(episode_db_id, segments, cur=cur)
+
+            # Mark as processing — full "completed" status set at end of pipeline.
+            # speaker_filtered is an *eligibility* flag ("ingested / available for
+            # korado_only retrieval"), set True for every ingested episode so
+            # retrieval works regardless of diarization availability.
+            # diarization_applied is the *honest* flag: True only when host speech
+            # was actually removed (Step 3 succeeded). See migration 0006.
             update_episode_status(
                 episode_db_id,
                 "processing",
                 guest_speaker_id=identified_guest,
-                speaker_filtered=True
+                speaker_filtered=True,
+                diarization_applied=diarization_applied,
+                cur=cur
             )
         logger.info("Stored %d segments in database for episode %s", len(segments), episode_id)
     except Exception as e:
@@ -376,12 +404,15 @@ def ingest_single_mp3(
         logger.exception("Episode summary generation failed for %s: %s", episode_id, _e)
         # Non-blocking: ingestion still completes without a pre-computed summary
 
-    # All steps done — now mark episode as completed
+    # All steps done — now mark episode as completed.
+    # speaker_filtered = eligibility (always True for ingested episodes);
+    # diarization_applied = honest "host speech was actually removed" (see Step 3).
     update_episode_status(
         episode_db_id,
         "completed",
         guest_speaker_id=identified_guest,
-        speaker_filtered=True
+        speaker_filtered=True,
+        diarization_applied=diarization_applied
     )
     status.set_phase("complete", percent=100)
     logger.info("Ingest complete: %s", episode_id)
@@ -398,121 +429,115 @@ def ingest_single_mp3(
         result["segments_filtered"] = f"{len(segments)}/{original_segment_count}"
     return result
 
-_CYRILLIC_PAIRS = [
-    ("љ","lj"),("Љ","Lj"),("њ","nj"),("Њ","Nj"),("џ","dž"),("Џ","Dž"),
-    ("а","a"),("б","b"),("в","v"),("г","g"),("д","d"),("ђ","đ"),("е","e"),
-    ("ж","ž"),("з","z"),("и","i"),("ј","j"),("к","k"),("л","l"),("м","m"),
-    ("н","n"),("о","o"),("п","p"),("р","r"),("с","s"),("т","t"),("ћ","ć"),
-    ("у","u"),("ф","f"),("х","h"),("ц","c"),("ч","č"),("ш","š"),
-    ("А","A"),("Б","B"),("В","V"),("Г","G"),("Д","D"),("Ђ","Đ"),("Е","E"),
-    ("Ж","Ž"),("З","Z"),("И","I"),("Ј","J"),("К","K"),("Л","L"),("М","M"),
-    ("Н","N"),("О","O"),("П","P"),("Р","R"),("С","S"),("Т","T"),("Ћ","Ć"),
-    ("У","U"),("Ф","F"),("Х","H"),("Ц","C"),("Ч","Č"),("Ш","Š"),
-]
-
-def _transliterate_cyrillic(text: str) -> str:
-    """Transliterate Serbian Cyrillic to Latin so Claude doesn't reproduce it."""
-    for src, dst in _CYRILLIC_PAIRS:
-        text = text.replace(src, dst)
-    return text
+def _tag(text: str, name: str) -> str:
+    m = re.search(rf"<{name}>(.*?)</{name}>", text, re.DOTALL)
+    return m.group(1).strip() if m else ""
 
 
-def generate_episode_summary(episode_db_id: int, episode_title: str) -> bool:
+def generate_episode_summary(episode_db_id: int, episode_title: str, force: bool = False) -> bool:
+    """Write the episode's reading page: short + long summary, topics, quotes.
+
+    Reads the WHOLE transcript (an episode is ~35k chars / ~10k tokens). The old
+    version read the first 4000 chars only — the opening minutes — and wrote in
+    Korado's first person; summaries are now neutral, because they are shown on
+    the public Explora page and feed the knowledge mode.
     """
-    Generate and store a pre-computed episode summary using Claude Haiku.
-    Uses the same Anthropic client and model as the rest of the pipeline.
-    Returns True on success, False if skipped or failed.
-    """
-    api_key = os.getenv("ANTHROPIC_API_KEY")
-    if not api_key:
+    from . import llm
+    if not os.getenv("ANTHROPIC_API_KEY"):
         logger.info("Skipping summary generation: ANTHROPIC_API_KEY not set")
         return False
 
-    # Check if summary already exists
-    try:
-        with get_db_cursor() as cur:
-            cur.execute(
-                "SELECT id FROM episode_summaries WHERE episode_id = %s",
-                (episode_db_id,)
-            )
-            if cur.fetchone():
-                logger.info("Summary already exists for episode %d, skipping", episode_db_id)
-                return True
-    except Exception as e:
-        logger.warning("Summary existence check failed: %s", e)
+    if not force:
+        try:
+            with get_db_cursor() as cur:
+                cur.execute("SELECT 1 FROM episode_summaries WHERE episode_id = %s", (episode_db_id,))
+                if cur.fetchone():
+                    return True
+        except Exception as e:
+            logger.warning("Summary existence check failed: %s", e)
 
-    # Fetch chronological segments (up to 50 for good coverage)
     try:
         with get_db_cursor() as cur:
-            cur.execute("""
-                SELECT text, start_time
-                FROM segments
-                WHERE episode_id = %s
-                ORDER BY start_time ASC
-                LIMIT 50
-            """, (episode_db_id,))
+            # Air date from the title ("Explora 16-09-2025-"); orders themes in time.
+            # Best effort: never block the summary on it.
+            cur.execute("SAVEPOINT air_date")
+            try:
+                cur.execute(
+                    r"""UPDATE episodes SET air_date = to_date(
+                            substring(title from '(\d{1,2}-\d{1,2}-\d{4})'), 'DD-MM-YYYY')
+                        WHERE id = %s AND air_date IS NULL AND title ~ '\d{1,2}-\d{1,2}-\d{4}'""",
+                    (episode_db_id,),
+                )
+            except Exception as e:
+                cur.execute("ROLLBACK TO SAVEPOINT air_date")
+                logger.warning("air_date not set for episode %d: %s", episode_db_id, e)
+            cur.execute(
+                "SELECT text, start_time FROM segments WHERE episode_id = %s ORDER BY start_time ASC",
+                (episode_db_id,),
+            )
             rows = cur.fetchall()
     except Exception as e:
         logger.error("Failed to fetch segments for summary: %s", e)
         return False
 
-    if not rows:
+    lines = []
+    for r in rows:
+        t = (r["text"] or "").strip()
+        if t:
+            m = int(r["start_time"] or 0) // 60
+            lines.append(f"[{m:02d} min] {t}")
+    if not lines:
         logger.warning("No segments found for episode %d, skipping summary", episode_db_id)
         return False
-
-    context = "\n\n".join((r["text"] or "").strip() for r in rows if (r["text"] or "").strip())
-    if not context:
-        return False
+    transcript = to_latin("\n".join(lines))
 
     guest_name = os.getenv("GUEST_NAME", "Korado")
-    model = os.getenv("ANTHROPIC_MODEL", "claude-haiku-4-5-20251001")
-
     system_prompt = (
-        f"Ti si {guest_name}. Govoriš u prvom licu. Pišeš sažetak svoje podcast epizode. "
-        f"Piši ISKLJUČIVO latiničnim pismom, bez ćirilice."
+        f"Pišeš sažetke emisija podcasta Explora u kojima govori {guest_name}. "
+        "Pišeš u trećem licu, neutralno i točno, samo ono što je u transkriptu. "
+        "Hrvatski jezik, latinica."
     )
     user_prompt = (
-        f"Napiši sažetak epizode '{episode_title}' u prvom licu.\n"
-        f"Uključi: koje smo glavne teme obrađivali, koji su tvoji ključni stavovi i poruke, "
-        f"što bi posebno naglasio/la iz ove epizode.\n"
-        f"Maksimalno 500 riječi. Odgovaraj NA HRVATSKOM JEZIKU latiničnim pismom.\n\n"
-        f"Transkript (isječak):\n{_transliterate_cyrillic(context[:4000])}"
+        f"Emisija: {episode_title}\n\nCijeli transkript (oznake minuta u zagradama):\n{transcript}\n\n"
+        "Vrati točno ove dijelove:\n"
+        "<kratko>2 rečenice: o čemu je emisija</kratko>\n"
+        "<teme>5-10 glavnih tema, svaka u svom retku, 1-4 riječi</teme>\n"
+        f"<sazetak>Markdown, 300-600 riječi: po temama (## naslov teme), što je {guest_name} "
+        "tvrdio i kojim argumentima, s minutom gdje je to rečeno, npr. (12. min). Na kraju "
+        "## Glavna poruka u 2-3 rečenice.</sazetak>\n"
+        f"<citati>3-5 doslovnih kratkih citata {guest_name} iz transkripta, svaki u svom retku</citati>"
     )
-
     try:
-        import anthropic as _anthropic
-        client = _anthropic.Anthropic(api_key=api_key)
-        msg = client.messages.create(
-            model=model,
-            max_tokens=800,
-            system=system_prompt,
-            messages=[{"role": "user", "content": user_prompt}],
-        )
-        summary_long = _transliterate_cyrillic(msg.content[0].text.strip())
-        token_count = msg.usage.input_tokens + msg.usage.output_tokens
+        raw = llm.complete(user_prompt, system_prompt, max_tokens=6000, effort="low")
     except Exception as e:
-        logger.error("Claude summary generation failed: %s", e)
+        logger.error("Summary generation failed: %s", e)
         return False
 
-    # Build a short summary (first 2 sentences)
-    sentences = [s.strip() for s in summary_long.replace("\n", " ").split(".") if len(s.strip()) > 20]
-    summary_short = ". ".join(sentences[:2]) + "." if sentences else summary_long[:200]
+    summary_long = to_latin(_tag(raw, "sazetak"))
+    if len(summary_long) < 200:
+        logger.error("Summary for episode %d came back empty/malformed", episode_db_id)
+        return False
+    summary_short = to_latin(_tag(raw, "kratko"))[:600]
+    topics = [to_latin(t.strip("-•* ").strip()) for t in _tag(raw, "teme").splitlines() if t.strip()][:12]
+    quotes = [to_latin(q.strip("-•* ").strip()) for q in _tag(raw, "citati").splitlines() if q.strip()][:6]
 
-    # Store in database
     try:
         with get_db_cursor() as cur:
             cur.execute("""
                 INSERT INTO episode_summaries
-                    (episode_id, summary_short, summary_long, model_used, token_count)
-                VALUES (%s, %s, %s, %s, %s)
+                    (episode_id, summary_short, summary_long, topics, key_quotes, model_used, token_count)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (episode_id) DO UPDATE SET
                     summary_short = EXCLUDED.summary_short,
                     summary_long  = EXCLUDED.summary_long,
+                    topics        = EXCLUDED.topics,
+                    key_quotes    = EXCLUDED.key_quotes,
                     model_used    = EXCLUDED.model_used,
                     token_count   = EXCLUDED.token_count,
                     generated_at  = NOW()
-            """, (episode_db_id, summary_short, summary_long, model, token_count))
-        logger.info("Stored episode summary for episode %d (%d tokens)", episode_db_id, token_count)
+            """, (episode_db_id, summary_short, summary_long, topics, quotes,
+                  llm.model_name(), len(transcript) // 4))
+        logger.info("Stored episode summary for episode %d", episode_db_id)
         return True
     except Exception as e:
         logger.error("Failed to store episode summary: %s", e)
@@ -723,8 +748,14 @@ def transcribe_openai(audio_path: Path):
 
 
 def _clean_transcript_text(text: str) -> str:
-    """Remove non-Latin script characters (CJK, Arabic, etc.) that Whisper occasionally hallucinates."""
+    """Remove non-Latin script characters (CJK, Arabic, etc.) that Whisper occasionally hallucinates.
+
+    Serbian/Russian Cyrillic is transliterated to Latin first (to_latin) — it is
+    real speech content, not a hallucination; dropping it lost transcript text.
+    Whatever Cyrillic survives transliteration is then stripped as noise.
+    """
     import unicodedata
+    text = to_latin(text)
     cleaned = []
     for char in text:
         cat = unicodedata.category(char)

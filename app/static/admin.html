@@ -3,58 +3,19 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Admin — Korado AI</title>
+    <title>Admin — Mali Korado</title>
     <script src="https://cdn.tailwindcss.com"></script>
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
+    <link rel="icon" type="image/svg+xml" href="/korado-mark.svg">
     <link rel="stylesheet" href="/style.css">
+    <link rel="stylesheet" href="/chat.css">
+    <link rel="stylesheet" href="/admin-v3.css">
 </head>
 <body class="h-full">
 <div class="page-shell">
 
-    <!-- Sidebar -->
-    <div class="sidebar">
-        <div style="padding: 12px 12px 8px;">
-            <div style="display:flex;align-items:center;gap:10px;padding:10px 12px;">
-                <div style="width:32px;height:32px;border-radius:8px;background:linear-gradient(135deg,#7c3aed,#2563eb);display:flex;align-items:center;justify-content:center;flex-shrink:0;">
-                    <i class="fas fa-brain" style="color:#fff;font-size:0.875rem;"></i>
-                </div>
-                <div>
-                    <p style="font-size:0.9375rem;font-weight:600;margin:0;color:#fff;">Korado AI</p>
-                    <p style="font-size:0.75rem;margin:0;opacity:0.45;">Podcast Knowledge</p>
-                </div>
-            </div>
-        </div>
-
-        <nav style="flex:1;padding:4px 12px;display:flex;flex-direction:column;gap:2px;">
-            <a href="/chat.html" class="sidebar-link">
-                <i class="fas fa-comment-dots w-4"></i>
-                <span>Chat</span>
-            </a>
-            <a href="/ingest.html" class="sidebar-link">
-                <i class="fas fa-upload w-4"></i>
-                <span>Content Studio</span>
-            </a>
-            <a href="/admin.html" class="sidebar-link active">
-                <i class="fas fa-chart-line w-4"></i>
-                <span>Admin</span>
-            </a>
-        </nav>
-
-        <div style="padding:12px;border-top:1px solid rgba(255,255,255,0.08);">
-            <div class="sidebar-link" style="gap:10px;">
-                <div style="position:relative;flex-shrink:0;">
-                    <div style="width:32px;height:32px;border-radius:50%;background:linear-gradient(135deg,#7c3aed,#2563eb);display:flex;align-items:center;justify-content:center;">
-                        <i class="fas fa-brain" style="color:#fff;font-size:0.7rem;"></i>
-                    </div>
-                    <div id="statusIndicator" style="position:absolute;bottom:-1px;right:-1px;width:10px;height:10px;border-radius:50%;background:#22c55e;border:2px solid #202123;"></div>
-                </div>
-                <div style="flex:1;min-width:0;">
-                    <p style="font-size:0.875rem;font-weight:500;margin:0;color:#fff;">Korado AI</p>
-                    <p id="statusText" style="font-size:0.75rem;margin:0;opacity:0.45;">Online</p>
-                </div>
-            </div>
-        </div>
-    </div>
+    <aside id="appSidebar"></aside>
+    <script src="/shell.js"></script>
 
     <!-- Main -->
     <div class="page-main">
@@ -81,7 +42,7 @@
                             <div class="stat-card-value" id="statEpisodes">—</div>
                             <div class="stat-card-label">Epizode</div>
                         </div>
-                        <div class="stat-card-icon" style="background:#eff6ff;color:#2563eb;">
+                        <div class="stat-card-icon" style="background:#f3f4f6;color:#374151;">
                             <i class="fas fa-podcast"></i>
                         </div>
                     </div>
@@ -90,7 +51,7 @@
                             <div class="stat-card-value" id="statSegments">—</div>
                             <div class="stat-card-label">Segmenti</div>
                         </div>
-                        <div class="stat-card-icon" style="background:#f0fdf4;color:#16a34a;">
+                        <div class="stat-card-icon" style="background:#f3f4f6;color:#374151;">
                             <i class="fas fa-align-left"></i>
                         </div>
                     </div>
@@ -99,7 +60,7 @@
                             <div class="stat-card-value" id="statQA">—</div>
                             <div class="stat-card-label">QA parovi</div>
                         </div>
-                        <div class="stat-card-icon" style="background:#faf5ff;color:#7c3aed;">
+                        <div class="stat-card-icon" style="background:#f3f4f6;color:#374151;">
                             <i class="fas fa-question-circle"></i>
                         </div>
                     </div>
@@ -108,13 +69,45 @@
                             <div class="stat-card-value" id="statDBSize">—</div>
                             <div class="stat-card-label">Baza podataka</div>
                         </div>
-                        <div class="stat-card-icon" style="background:#fff7ed;color:#ea580c;">
+                        <div class="stat-card-icon" style="background:#f3f4f6;color:#374151;">
                             <i class="fas fa-database"></i>
                         </div>
                     </div>
                 </div>
 
                 <!-- Actions -->
+                <!-- Users -->
+                <div class="card">
+                    <div class="card-header">
+                        <div class="card-header-left">
+                            <h3>Korisnici <span id="pendingBadge" class="badge" style="display:none;background:#fef3c7;color:#92400e;"></span></h3>
+                            <p>Odobravanje računa i pozivnice</p>
+                        </div>
+                        <div style="display:flex;gap:8px;align-items:center;">
+                            <select id="userFilter" onchange="loadUsers()" class="btn btn-ghost btn-sm">
+                                <option value="">Svi</option>
+                                <option value="pending">Na čekanju</option>
+                                <option value="approved">Odobreni</option>
+                                <option value="blocked">Blokirani</option>
+                            </select>
+                            <button class="btn btn-ghost btn-sm" onclick="createInvite()">
+                                <i class="fas fa-ticket"></i> Nova pozivnica
+                            </button>
+                        </div>
+                    </div>
+                    <div class="card-body">
+                        <p id="inviteResult" style="display:none;margin-bottom:12px;padding:10px 12px;background:#f0fdf4;border:1px solid #bbf7d0;border-radius:10px;font-size:0.8rem;"></p>
+                        <table class="data-table">
+                            <thead>
+                                <tr><th>Email</th><th>Ime</th><th>Uloga</th><th>Status</th><th>Registriran</th><th></th></tr>
+                            </thead>
+                            <tbody id="usersTable">
+                                <tr><td colspan="6" style="padding:24px;text-align:center;color:#9ca3af;">Učitavam…</td></tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+
                 <div class="card">
                     <div class="card-header">
                         <div class="card-header-left">
@@ -125,7 +118,7 @@
                     <div class="card-body">
                         <div class="action-grid">
                             <button class="action-card" onclick="triggerReindex()">
-                                <div class="action-card-icon" style="background:#eff6ff;color:#2563eb;">
+                                <div class="action-card-icon" style="background:#f3f4f6;color:#374151;">
                                     <i class="fas fa-layer-group"></i>
                                 </div>
                                 <div>
@@ -134,7 +127,7 @@
                                 </div>
                             </button>
                             <button class="action-card" onclick="goToIngest()">
-                                <div class="action-card-icon" style="background:#ecfdf5;color:#059669;">
+                                <div class="action-card-icon" style="background:#f3f4f6;color:#374151;">
                                     <i class="fas fa-upload"></i>
                                 </div>
                                 <div>
@@ -143,7 +136,7 @@
                                 </div>
                             </button>
                             <button class="action-card" onclick="checkHealth()">
-                                <div class="action-card-icon" style="background:#faf5ff;color:#7c3aed;">
+                                <div class="action-card-icon" style="background:#f3f4f6;color:#374151;">
                                     <i class="fas fa-heartbeat"></i>
                                 </div>
                                 <div>
@@ -155,6 +148,75 @@
 
                         <!-- Action result -->
                         <div id="actionResult" style="display:none;margin-top:16px;"></div>
+                    </div>
+                </div>
+
+                <!-- Persona principles -->
+                <div class="card">
+                    <div class="card-header">
+                        <div class="card-header-left">
+                            <h3>Koradovi principi (persona)</h3>
+                            <p>Cross-episode okviri, vrijednosti i mentalni modeli koji ulaze u svaki sistem prompt</p>
+                        </div>
+                        <div style="display:flex;gap:8px;align-items:center;">
+                            <span id="personaCount" class="badge badge-gray" style="display:none;"></span>
+                            <button class="btn btn-ghost btn-sm" onclick="loadPersona()"><i class="fas fa-sync-alt"></i> Osvježi</button>
+                            <button class="btn btn-primary btn-sm" onclick="buildPersona()"><i class="fas fa-magic-wand-sparkles"></i> Re-extract</button>
+                        </div>
+                    </div>
+                    <div style="overflow-x:auto;">
+                        <table class="data-table">
+                            <thead>
+                                <tr>
+                                    <th>Kategorija</th>
+                                    <th>Naslov</th>
+                                    <th>Statement</th>
+                                    <th>Težina</th>
+                                    <th></th>
+                                </tr>
+                            </thead>
+                            <tbody id="personaTable">
+                                <tr><td colspan="5" style="padding:24px;text-align:center;color:#9ca3af;">Učitavanje…</td></tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+
+                <!-- Unanswered questions -->
+                <div class="card">
+                    <div class="card-header">
+                        <div class="card-header-left">
+                            <h3>Neobrađena pitanja</h3>
+                            <p>Pitanja koja Mali Korado nije mogao utemeljeno odgovoriti — kandidati za sljedeće epizode</p>
+                        </div>
+                        <div style="display:flex;gap:8px;align-items:center;">
+                            <select id="unansweredFilter" onchange="loadUnanswered()" class="btn btn-ghost btn-sm" style="padding:6px 10px;">
+                                <option value="open">Otvorena</option>
+                                <option value="queued">U redu za obradu</option>
+                                <option value="answered">Riješena</option>
+                                <option value="ignored">Ignorirana</option>
+                                <option value="all">Sve</option>
+                            </select>
+                            <span id="unansweredCount" class="badge badge-gray" style="display:none;"></span>
+                            <button class="btn btn-ghost btn-sm" onclick="loadUnanswered()"><i class="fas fa-sync-alt"></i></button>
+                        </div>
+                    </div>
+                    <div style="overflow-x:auto;">
+                        <table class="data-table">
+                            <thead>
+                                <tr>
+                                    <th>Pitanje</th>
+                                    <th>Intent</th>
+                                    <th>Top sim</th>
+                                    <th>Broj upita</th>
+                                    <th>Zadnji put</th>
+                                    <th>Akcije</th>
+                                </tr>
+                            </thead>
+                            <tbody id="unansweredTable">
+                                <tr><td colspan="6" style="padding:24px;text-align:center;color:#9ca3af;">Učitavanje…</td></tr>
+                            </tbody>
+                        </table>
                     </div>
                 </div>
 
@@ -200,7 +262,245 @@
 <script>
 // ── Data loading ────────────────────────────────────────────────────
 async function loadData() {
-    await Promise.all([loadDatabaseHealth(), loadEpisodes()]);
+    await Promise.all([loadDatabaseHealth(), loadEpisodes(), loadPersona(), loadUnanswered(), loadUsers()]);
+}
+
+// ── Users ───────────────────────────────────────────────────────────
+const USER_STATUS = {
+    pending:  { label: 'Na čekanju', bg: '#fef3c7', fg: '#92400e' },
+    approved: { label: 'Odobren',    bg: '#dcfce7', fg: '#166534' },
+    blocked:  { label: 'Blokiran',   bg: '#fee2e2', fg: '#991b1b' },
+};
+
+async function loadUsers() {
+    const tbody = document.getElementById('usersTable');
+    const filter = document.getElementById('userFilter').value;
+    try {
+        const res = await fetch(`/admin/users${filter ? '?status_filter=' + filter : ''}`);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+
+        const badge = document.getElementById('pendingBadge');
+        badge.textContent = data.pending_count;
+        badge.style.display = data.pending_count ? 'inline-flex' : 'none';
+
+        if (!data.users.length) {
+            tbody.innerHTML = '<tr><td colspan="6" style="padding:24px;text-align:center;color:#9ca3af;">Nema korisnika.</td></tr>';
+            return;
+        }
+        tbody.innerHTML = data.users.map(u => {
+            const s = USER_STATUS[u.status] || USER_STATUS.pending;
+            const actions = [];
+            if (u.status !== 'approved') actions.push(`<button class="btn btn-ghost btn-sm" onclick="setUserStatus(${u.id},'approved')">Odobri</button>`);
+            if (u.status !== 'blocked')  actions.push(`<button class="btn btn-ghost btn-sm" style="color:#991b1b;" onclick="setUserStatus(${u.id},'blocked')">Blokiraj</button>`);
+            return `<tr>
+                <td>${escapeHtmlAdmin(u.email)}</td>
+                <td>${escapeHtmlAdmin(u.display_name || '—')}</td>
+                <td>${u.role === 'admin' ? '<b>admin</b>' : 'korisnik'}</td>
+                <td><span class="badge" style="background:${s.bg};color:${s.fg};">${s.label}</span></td>
+                <td>${new Date(u.created_at).toLocaleDateString('hr-HR')}</td>
+                <td style="text-align:right;white-space:nowrap;">${actions.join(' ')}</td>
+            </tr>`;
+        }).join('');
+    } catch (e) {
+        tbody.innerHTML = `<tr><td colspan="6" style="padding:24px;text-align:center;color:#ef4444;">Greška: ${escapeHtmlAdmin(e.message)}</td></tr>`;
+    }
+}
+
+async function setUserStatus(userId, status) {
+    const verb = status === 'blocked' ? 'blokirati' : 'odobriti';
+    if (!confirm(`Sigurno želite ${verb} ovog korisnika?`)) return;
+    try {
+        const res = await fetch(`/admin/users/${userId}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ status }),
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        loadUsers();
+    } catch (e) {
+        alert(`Promjena nije uspjela: ${e.message}`);
+    }
+}
+
+async function createInvite() {
+    const maxUses = parseInt(prompt('Koliko puta se pozivnica smije iskoristiti?', '1'), 10);
+    if (!maxUses || maxUses < 1) return;
+    try {
+        const res = await fetch('/admin/invites', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ max_uses: maxUses, expires_days: 30 }),
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const invite = await res.json();
+        const box = document.getElementById('inviteResult');
+        box.textContent = `Kod: ${invite.code} · ${invite.max_uses} korištenja · vrijedi 30 dana`;
+        box.style.display = 'block';
+    } catch (e) {
+        alert(`Kreiranje pozivnice nije uspjelo: ${e.message}`);
+    }
+}
+
+
+// ── Persona principles ──────────────────────────────────────────────
+const PERSONA_LABELS = {
+    frame: 'Okvir', value: 'Vrijednost', heuristic: 'Heuristika',
+    mental_model: 'Mentalni model', idiom: 'Idiom',
+};
+
+async function loadPersona() {
+    try {
+        const res = await fetch('/admin/persona');
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        const items = data.items || [];
+        const tbody = document.getElementById('personaTable');
+        const count = document.getElementById('personaCount');
+        if (count) {
+            count.textContent = `${items.length}`;
+            count.style.display = items.length ? 'inline-flex' : 'none';
+        }
+        if (!items.length) {
+            tbody.innerHTML = `<tr><td colspan="5" style="padding:24px;text-align:center;color:#9ca3af;">
+                Nema principa. Klikni <b>Re-extract</b> za prvi prolaz (~30-60s, koristi Anthropic API).
+            </td></tr>`;
+            return;
+        }
+        tbody.innerHTML = items.map(p => `
+            <tr>
+                <td><span class="badge badge-gray">${escapeHtmlAdmin(PERSONA_LABELS[p.category] || p.category)}</span></td>
+                <td style="max-width:240px;word-wrap:break-word;font-weight:500;">${escapeHtmlAdmin(p.title)}</td>
+                <td style="max-width:480px;word-wrap:break-word;color:#4b5563;font-size:0.875rem;">${escapeHtmlAdmin(p.statement)}</td>
+                <td style="white-space:nowrap;">${(p.weight || 1).toFixed(1)}</td>
+                <td style="white-space:nowrap;">
+                    <button class="btn btn-ghost btn-sm" onclick="editPrinciple(${p.id})" title="Uredi"><i class="fas fa-pen"></i></button>
+                    <button class="btn btn-ghost btn-sm" onclick="deletePrinciple(${p.id})" title="Obriši" style="color:#dc2626;"><i class="fas fa-trash"></i></button>
+                </td>
+            </tr>
+        `).join('');
+    } catch (e) {
+        document.getElementById('personaTable').innerHTML = `<tr><td colspan="5" style="padding:16px;color:#dc2626;">Greška: ${e.message}</td></tr>`;
+    }
+}
+
+function _personaShow(html, color) {
+    const result = document.getElementById('actionResult');
+    if (!result) return;
+    result.style.display = 'block';
+    result.innerHTML = `<div class="card-body" ${color ? `style="color:${color};"` : ''}>${html}</div>`;
+}
+
+async function buildPersona() {
+    if (!confirm('Pokrenuti svježu ekstrakciju principa?\n\nTraje ~1-2 min (Anthropic API + embedding). Po završetku se verificiraju embeddinzi i očisti cache odgovora. Radi u pozadini — možeš zatvoriti dijalog.')) return;
+    try {
+        const res = await fetch('/admin/persona/build', {method: 'POST'});
+        if (res.status === 409) { _personaShow('⏳ Re-extract je već u tijeku — pričekaj da završi.', '#b45309'); return; }
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        _personaShow('<div class="spinner"></div> Ekstrakcija pokrenuta…');
+        await pollPersonaBuild();
+    } catch (e) {
+        _personaShow(`Greška: ${e.message}`, '#dc2626');
+    }
+}
+
+async function pollPersonaBuild() {
+    for (let i = 0; i < 150; i++) {            // ~5 min ceiling
+        await new Promise(r => setTimeout(r, 2000));
+        let st;
+        try { st = await (await fetch('/admin/persona/build/status')).json(); }
+        catch { continue; }
+        if (st.state === 'running') {
+            _personaShow(`<div class="spinner"></div> ${st.message || 'U tijeku…'}`);
+        } else if (st.state === 'done') {
+            const bad = (st.null_embeddings || 0) > 0;
+            const warn = bad ? `<br><span style="color:#dc2626;">⚠ ${st.null_embeddings} principa bez embeddinga — provjeri model/log.</span>` : '';
+            _personaShow(`✅ Gotovo. Principa: <b>${st.principles}</b> · NULL embeddinga: <b>${st.null_embeddings}</b> · cache očišćen: <b>${st.cache_flushed}</b>${warn}`, bad ? null : '#15803d');
+            await loadPersona();
+            return;
+        } else if (st.state === 'error') {
+            _personaShow(`Greška u ekstrakciji: ${st.message}`, '#dc2626');
+            return;
+        }
+    }
+    _personaShow('Isteklo čekanje statusa — provjeri ručno (Osvježi).', '#b45309');
+}
+
+async function editPrinciple(pid) {
+    const newStatement = prompt('Novi statement (prazno = otkaži):');
+    if (!newStatement) return;
+    try {
+        const res = await fetch(`/admin/persona/${pid}`, {
+            method: 'PATCH',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({statement: newStatement.trim()}),
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        await loadPersona();
+    } catch (e) { alert('Greška: ' + e.message); }
+}
+
+async function deletePrinciple(pid) {
+    if (!confirm('Obrisati ovaj princip?')) return;
+    try {
+        const res = await fetch(`/admin/persona/${pid}`, {method: 'DELETE'});
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        await loadPersona();
+    } catch (e) { alert('Greška: ' + e.message); }
+}
+
+// ── Unanswered questions ────────────────────────────────────────────
+async function loadUnanswered() {
+    const filter = document.getElementById('unansweredFilter')?.value || 'open';
+    try {
+        const res = await fetch(`/admin/unanswered?status_filter=${filter}&limit=200`);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        const items = data.items || [];
+        const tbody = document.getElementById('unansweredTable');
+        const count = document.getElementById('unansweredCount');
+        if (count) {
+            count.textContent = `${items.length}`;
+            count.style.display = items.length ? 'inline-flex' : 'none';
+        }
+        if (!items.length) {
+            tbody.innerHTML = `<tr><td colspan="6" style="padding:24px;text-align:center;color:#9ca3af;">Nema pitanja u ovom statusu.</td></tr>`;
+            return;
+        }
+        tbody.innerHTML = items.map(u => `
+            <tr>
+                <td style="max-width:380px;word-wrap:break-word;">${escapeHtmlAdmin(u.question)}</td>
+                <td><span class="badge badge-gray">${escapeHtmlAdmin(u.intent || '—')}</span></td>
+                <td style="white-space:nowrap;">${u.top_sim != null ? Number(u.top_sim).toFixed(3) : '—'}</td>
+                <td style="white-space:nowrap;text-align:center;"><b>${u.ask_count}</b></td>
+                <td style="white-space:nowrap;font-size:0.85rem;color:#6b7280;">${new Date(u.last_asked_at).toLocaleString('hr-HR')}</td>
+                <td style="white-space:nowrap;">
+                    <button class="btn btn-ghost btn-sm" onclick="setUnansweredStatus(${u.id}, 'queued')" title="U red">📥</button>
+                    <button class="btn btn-ghost btn-sm" onclick="setUnansweredStatus(${u.id}, 'answered')" title="Riješeno">✓</button>
+                    <button class="btn btn-ghost btn-sm" onclick="setUnansweredStatus(${u.id}, 'ignored')" title="Ignoriraj">✕</button>
+                </td>
+            </tr>
+        `).join('');
+    } catch (e) {
+        document.getElementById('unansweredTable').innerHTML = `<tr><td colspan="6" style="padding:16px;color:#dc2626;">Greška: ${e.message}</td></tr>`;
+    }
+}
+
+async function setUnansweredStatus(qid, status) {
+    try {
+        const res = await fetch(`/admin/unanswered/${qid}`, {
+            method: 'PATCH',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({status}),
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        await loadUnanswered();
+    } catch (e) { alert('Greška: ' + e.message); }
+}
+
+function escapeHtmlAdmin(s) {
+    if (s == null) return '';
+    return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
 
 async function loadDatabaseHealth() {

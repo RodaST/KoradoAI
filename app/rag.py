@@ -5,34 +5,28 @@ import logging
 import redis
 import hashlib
 
-# Serbian Cyrillic → Latin transliteration (applied to all context before sending to LLM)
-_CYR_PAIRS = [
-    ("љ","lj"),("Љ","Lj"),("њ","nj"),("Њ","Nj"),("џ","dž"),("Џ","Dž"),
-    ("а","a"),("б","b"),("в","v"),("г","g"),("д","d"),("ђ","đ"),("е","e"),
-    ("ж","ž"),("з","z"),("и","i"),("ј","j"),("к","k"),("л","l"),("м","m"),
-    ("н","n"),("о","o"),("п","p"),("р","r"),("с","s"),("т","t"),("ћ","ć"),
-    ("у","u"),("ф","f"),("х","h"),("ц","c"),("ч","č"),("ш","š"),
-    ("А","A"),("Б","B"),("В","V"),("Г","G"),("Д","D"),("Ђ","Đ"),("Е","E"),
-    ("Ж","Ž"),("З","Z"),("И","I"),("Ј","J"),("К","K"),("Л","L"),("М","M"),
-    ("Н","N"),("О","O"),("П","P"),("Р","R"),("С","S"),("Т","T"),("Ћ","Ć"),
-    ("У","U"),("Ф","F"),("Х","H"),("Ц","C"),("Ч","Č"),("Ш","Š"),
-]
-
-def _latin(text: str) -> str:
-    """Transliterate any Serbian Cyrillic in text to Latin."""
-    for src, dst in _CYR_PAIRS:
-        text = text.replace(src, dst)
-    return text
+from .text_utils import to_latin as _latin  # noqa: F401 — kept as _latin for call sites
+from .evidence import Evidence
+from . import kg_retrieval
+from . import llm
 
 import numpy as np
 from sentence_transformers import SentenceTransformer
 from openai import OpenAI
+from psycopg2.extras import execute_values
 from dotenv import load_dotenv
-from .database import get_db_cursor, atomic_transaction, get_connection
+from .database import get_db_cursor, transaction
 
 load_dotenv()
 
 logger = logging.getLogger(__name__)
+
+import concurrent.futures as _futures
+# Shared background pool for fire-and-forget side work (follow-up suggestions)
+# and parallel query expansion (HyDE + rewrites). Previously each ask() created
+# a ThreadPoolExecutor and never shut it down, leaking a thread per query (F10).
+# 8 workers: each request may hold up to 3 slots (hyde, rewrites, suggestions).
+_BG_POOL = _futures.ThreadPoolExecutor(max_workers=8)
 
 # Redis client for caching
 redis_client = None
@@ -49,9 +43,26 @@ EMB_MODEL = os.getenv("EMBEDDING_MODEL", "sentence-transformers/paraphrase-multi
 EMB_BACKEND = os.getenv("EMBEDDINGS_BACKEND","local")  # local | openai
 OPENAI_EMB_MODEL = os.getenv("OPENAI_EMBEDDING_MODEL","text-embedding-3-small")
 
-TOP_K = int(os.getenv("TOP_K", "5"))
-MAX_CONTEXT_CHARS = int(os.getenv("MAX_CONTEXT_CHARS", "2200"))
-MAX_CONTEXT_ITEMS = int(os.getenv("MAX_CONTEXT_ITEMS", "3"))
+# BGE-M3 does symmetric, instruction-free dense retrieval — prepending the
+# e5-style "query:"/"passage:" prefix used by the legacy MiniLM/e5 path puts
+# queries and passages in different sub-spaces and hurts recall. Disable the
+# prefix for BGE models (override explicitly with EMB_USE_PREFIX).
+_DEFAULT_USE_PREFIX = "false" if "bge" in EMB_MODEL.lower() else "true"
+EMB_USE_PREFIX = os.getenv("EMB_USE_PREFIX", _DEFAULT_USE_PREFIX).lower() == "true"
+
+TOP_K = int(os.getenv("TOP_K", "20"))
+# Relevance gate: after MMR, keep passages within REL_DROP of the best passage
+# of the same kind (QA pair / transcript chunk) and above REL_FLOOR, but never
+# fewer than MIN_CONTEXT_ITEMS. Filling all 20 slots regardless padded the
+# context with neighbouring topics the model then wove in (measured: 3 of 20
+# passages on topic for a crypto question).
+REL_DROP = float(os.getenv("REL_DROP", "0.10"))
+REL_FLOOR = float(os.getenv("REL_FLOOR", "0.40"))
+MIN_CONTEXT_ITEMS = int(os.getenv("MIN_CONTEXT_ITEMS", "6"))
+FACT_REL_DROP = float(os.getenv("FACT_REL_DROP", "0.08"))
+ON_TOPIC_SIM = float(os.getenv("ON_TOPIC_SIM", "0.55"))
+MAX_CONTEXT_CHARS = int(os.getenv("MAX_CONTEXT_CHARS", "30000"))
+MAX_CONTEXT_ITEMS = int(os.getenv("MAX_CONTEXT_ITEMS", "20"))
 CONF_WEAK = float(os.getenv("CONF_WEAK_THRESHOLD", "0.25"))
 CONF_STRONG = float(os.getenv("CONF_STRONG_THRESHOLD", "0.45"))
 MIN_SIM_THRESHOLD = float(os.getenv("MIN_SIM_THRESHOLD", "0.2"))
@@ -63,11 +74,11 @@ SUMMARY_MMR_LAMBDA = float(os.getenv("SUMMARY_MMR_LAMBDA", "0.3"))
 SUMMARY_CHRON_LIMIT = int(os.getenv("SUMMARY_CHRON_LIMIT", "25"))
 DEFAULT_KORADO_ONLY = os.getenv("DEFAULT_KORADO_ONLY", "true").lower() == "true"
 
-# When retrieval confidence is very low, avoid slow LLM calls and respond safely.
-FAST_FAIL_ON_WEAK = os.getenv("FAST_FAIL_ON_WEAK", "true").lower() == "true"
-
-# Limit generation to keep CPU-only Ollama responsive.
-OLLAMA_NUM_PREDICT = int(os.getenv("OLLAMA_NUM_PREDICT", "256"))
+# Answer budget. One answer reads up to MAX_CONTEXT_ITEMS retrieved passages
+# (was 3 passages / 2200 chars — about half a page out of 76 hours of talk).
+REWRITE_FRESH_QUESTIONS = os.getenv("REWRITE_FRESH_QUESTIONS", "false").lower() == "true"
+KNOWLEDGE_FACTS_LIMIT = int(os.getenv("KNOWLEDGE_FACTS_LIMIT", "15"))
+ANSWER_MAX_TOKENS = int(os.getenv("ANSWER_MAX_TOKENS", "4000"))
 
 ENABLE_MULTI_QUERY = os.getenv("ENABLE_MULTI_QUERY", "true").lower() == "true"
 NUM_QUERY_REWRITES = int(os.getenv("NUM_QUERY_REWRITES", "2"))
@@ -75,32 +86,109 @@ MMR_LAMBDA = float(os.getenv("MMR_LAMBDA", "0.5"))
 
 # High/Medium improvements toggles
 ENABLE_HYDE = os.getenv("ENABLE_HYDE", "true").lower() == "true"
-ENABLE_RERANK = os.getenv("ENABLE_RERANK", "true").lower() == "true"
+# Off by default: the cross-encoder only reorders the 20 passages MMR already
+# chose, all of which reach the model, and costs ~20 s on CPU per question.
+ENABLE_RERANK = os.getenv("ENABLE_RERANK", "false").lower() == "true"
 ENABLE_ANSWER_VALIDATION = os.getenv("ENABLE_ANSWER_VALIDATION", "true").lower() == "true"
 
+# Only explicit "summarise" wording is a summary request. The old list also
+# caught "govori o", "stavovi o", "kako", "zašto" and every 18+ word question,
+# sending real opinion questions down the summary path.
 SUMMARY_INTENT_KEYWORDS = [
-    "sažetak", "ukratko", "glavne teme", "pregled", "overview", "o čemu", "što se priča",
-    "što se govori", "opis", "opći dojam", "generalni dojam", "što je bilo", "highlight",
-    "sumiraj", "summary", "summarize",
-]
-EXPLANATION_INTENT_KEYWORDS = [
-    "objasni", "objasnite", "pojasni", "pojasnite", "zašto", "kako", "što znači", "što se dogodilo",
+    "sažetak", "sazetak", "sažmi", "sazmi", "sumiraj", "ukratko", "summary", "summarize",
+    "glavne teme", "o čemu je bila", "o cemu je bila", "o čemu se pričalo", "pregled epizode",
+    "pregled emisije",
 ]
 OPINION_INTENT_KEYWORDS = [
-    "što misli", "što misliš", "kakav je stav", "kakav je tvoj stav",
-    "što misliš o", "kakvo je tvoje mišljenje", "kakvo je mišljenje",
-    "što smatraš", "tvoj stav", "tvoje mišljenje", "tvoja perspektiva",
-    "tvoje iskustvo", "tvoj savjet", "što preporučuješ", "tvoji savjeti",
-    "tvoje mišljenje o", "tvoj dojam",
+    "što misliš", "sta mislis", "što misli", "kakav je tvoj stav", "kakav je stav",
+    "tvoje mišljenje", "tvoj stav", "što smatraš", "što preporučuješ", "tvoj savjet",
+    "kako bi ti", "što bi ti", "kako gledaš", "kako vidiš",
 ]
 
-def _get_embedding_model():
-    """Lazy load embedding model to avoid loading on every import."""
-    return SentenceTransformer(EMB_MODEL)
+_EMB_MODEL_CACHE: Optional[SentenceTransformer] = None
+
+def _get_embedding_model() -> SentenceTransformer:
+    """Return the shared SentenceTransformer, loading once per process."""
+    global _EMB_MODEL_CACHE
+    if _EMB_MODEL_CACHE is None:
+        _EMB_MODEL_CACHE = SentenceTransformer(EMB_MODEL)
+    return _EMB_MODEL_CACHE
+
+
+def _to_pgvector_literal(vec) -> str:
+    """Format a numpy array or list as a pgvector text literal: '[0.1,0.2,...]'."""
+    if hasattr(vec, "tolist"):
+        vec = vec.tolist()
+    return "[" + ",".join(repr(float(x)) for x in vec) + "]"
+
+
+def _parse_pgvector(val) -> Optional[np.ndarray]:
+    """Parse a pgvector column value into a unit-normalized float32 vector.
+
+    psycopg2 returns vector columns as the text literal '[0.1,0.2,...]' (no
+    vector type registration in this codebase), but lists/arrays are also
+    handled defensively. Returns None when the value is missing/empty so callers
+    can fall back to re-embedding just that row.
+    """
+    if val is None:
+        return None
+    try:
+        if isinstance(val, str):
+            s = val.strip().strip("[]")
+            if not s:
+                return None
+            arr = np.array([float(x) for x in s.split(",")], dtype="float32")
+        elif hasattr(val, "tolist"):
+            arr = np.asarray(val.tolist(), dtype="float32")
+        else:
+            arr = np.asarray(list(val), dtype="float32")
+    except Exception:
+        return None
+    if arr.size == 0:
+        return None
+    norm = float(np.linalg.norm(arr)) + 1e-12
+    return arr / norm
+
+
+def _candidate_vectors(cands: List[Dict]) -> np.ndarray:
+    """Return a matrix of candidate embeddings, reusing vectors already stored
+    in the DB and only re-embedding rows that are missing one.
+
+    Previously every query re-encoded all candidate texts through the
+    SentenceTransformer on the hot path — a full forward pass per question even
+    though qa_pairs.embedding / segment_chunks.embedding already hold those
+    vectors (built with the same 'passage' prefix). Reusing them removes that
+    cost and is strictly more correct for segment chunks, whose stored embedding
+    is of the enriched chunk text rather than the reconstructed cand_text.
+    """
+    vecs: List[Optional[np.ndarray]] = []
+    missing_idx: List[int] = []
+    for i, c in enumerate(cands):
+        v = _parse_pgvector(c.get("embedding"))
+        if v is None:
+            missing_idx.append(i)
+            vecs.append(None)
+        else:
+            vecs.append(v)
+
+    if missing_idx:
+        texts = [
+            f"{cands[i].get('answer','')}\n\n[Pitanje]: {cands[i].get('question','')}"
+            for i in missing_idx
+        ]
+        embs = _embed_texts(texts, prefix="passage")
+        for j, i in enumerate(missing_idx):
+            vecs[i] = embs[j]
+        logger.debug(
+            "Candidate vectors: reused %d stored, re-embedded %d missing",
+            len(cands) - len(missing_idx), len(missing_idx),
+        )
+
+    return np.vstack(vecs)
 
 def _embed_texts(texts: List[str], prefix: str = "passage") -> np.ndarray:
     """Generate embeddings for texts using local or OpenAI backend."""
-    prefixed = [f"{prefix}: {t}" for t in texts]
+    prefixed = [f"{prefix}: {t}" for t in texts] if EMB_USE_PREFIX else list(texts)
     
     if EMB_BACKEND == "openai":
         client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
@@ -164,19 +252,25 @@ def build_index(korado_only: bool = True) -> Dict:
         logger.info("Generating embeddings...")
         embeddings = _embed_texts(texts, prefix="passage")
         
-        # Store embeddings in database
+        # Store embeddings in database (batched via execute_values)
         logger.info("Storing embeddings in database...")
-        conn = get_connection()
-        with atomic_transaction(conn):
-            with get_db_cursor() as cur:
-                for qa_id, embedding in zip(qa_ids, embeddings):
-                    # Convert numpy array to list for pgvector
-                    emb_list = embedding.tolist()
-                    cur.execute("""
-                        UPDATE qa_pairs 
-                        SET embedding = %s
-                        WHERE id = %s
-                    """, (emb_list, qa_id))
+        with transaction(dict_cursor=False) as cur:
+            rows_to_update = [
+                (qa_id, _to_pgvector_literal(embedding))
+                for qa_id, embedding in zip(qa_ids, embeddings)
+            ]
+            execute_values(
+                cur,
+                """
+                UPDATE qa_pairs AS qa
+                SET embedding = data.embedding::vector
+                FROM (VALUES %s) AS data(id, embedding)
+                WHERE qa.id = data.id
+                """,
+                rows_to_update,
+                template="(%s, %s)",
+                page_size=500,
+            )
         
         logger.info(f"Successfully embedded {len(rows)} new QA pairs")
         return {"built": True, "count": len(rows), "korado_only": korado_only}
@@ -196,8 +290,6 @@ def _contextual_enrich(chunk_text: str, surrounding_text: str) -> str:
     if not api_key or not surrounding_text:
         return chunk_text
     try:
-        import anthropic as _anthropic
-        client = _anthropic.Anthropic(api_key=api_key)
         prompt = (
             "Ovdje je isječak iz podcast transkripta:\n\n"
             f"<document>\n{surrounding_text[:2000]}\n</document>\n\n"
@@ -205,34 +297,51 @@ def _contextual_enrich(chunk_text: str, surrounding_text: str) -> str:
             "Napiši 1-2 rečenice koje opisuju što Korado objašnjava u ovom isječku, "
             "koristeći kontekst cijelog dokumenta. Samo kontekst, ništa drugo."
         )
-        resp = client.messages.create(
-            model="claude-haiku-4-5-20251001",
-            max_tokens=120,
-            messages=[{"role": "user", "content": prompt}],
-        )
-        context_summary = resp.content[0].text.strip()
+        context_summary = llm.complete(prompt, max_tokens=300, effort="low")
         return f"{context_summary}\n\n{chunk_text}"
     except Exception as e:
         logger.debug("Contextual enrichment skipped: %s", e)
         return chunk_text
 
 
-def build_segment_index(korado_only: bool = True, chunk_size: int = 400, overlap: int = 80) -> Dict:
+def build_segment_index(
+    korado_only: bool = True,
+    chunk_size: int = 400,
+    overlap: int = 80,
+    episode_id: int | None = None,
+) -> Dict:
     """Build a sliding-window embedding index over raw transcript segments.
 
-    This is the second retrieval layer alongside QA pairs. Raw segments capture
-    narrative content, opinions, and explanations that are never in Q&A form —
-    typically 50-60% of what Korado actually said.
+    Writes one row per chunk into the segment_chunks table. Each chunk row
+    references a representative segment for timestamp/audio context but is
+    stored separately so chunk granularity is independent of segment granularity.
+    Replaces an earlier scheme that wrote chunk embeddings onto segments rows
+    and left ~80% of segments uncovered by vector search.
 
     chunk_size / overlap are in approximate word counts.
     Contextual enrichment is applied when ANTHROPIC_API_KEY is set.
+    When episode_id is provided, only that episode is rebuilt; other episodes'
+    chunks are left untouched. This avoids re-enriching the whole corpus on
+    every per-episode ingest (which scaled linearly with corpus size).
     """
-    logger.info("Building segment index (korado_only=%s, chunk_size=%s)", korado_only, chunk_size)
+    logger.info(
+        "Building segment index (korado_only=%s, chunk_size=%s, episode_id=%s)",
+        korado_only, chunk_size, episode_id,
+    )
     try:
         with get_db_cursor() as cur:
-            if korado_only:
+            if episode_id is not None:
                 cur.execute("""
-                    SELECT s.id, s.episode_id, s.text, s.start_time, s.end_time,
+                    SELECT s.id, s.episode_id, COALESCE(s.labeled_text, s.text) AS text, s.start_time, s.end_time,
+                           e.title, e.audio_path
+                    FROM segments s
+                    JOIN episodes e ON e.id = s.episode_id
+                    WHERE s.episode_id = %s
+                    ORDER BY s.segment_index
+                """, (episode_id,))
+            elif korado_only:
+                cur.execute("""
+                    SELECT s.id, s.episode_id, COALESCE(s.labeled_text, s.text) AS text, s.start_time, s.end_time,
                            e.title, e.audio_path
                     FROM segments s
                     JOIN episodes e ON e.id = s.episode_id
@@ -241,7 +350,7 @@ def build_segment_index(korado_only: bool = True, chunk_size: int = 400, overlap
                 """)
             else:
                 cur.execute("""
-                    SELECT s.id, s.episode_id, s.text, s.start_time, s.end_time,
+                    SELECT s.id, s.episode_id, COALESCE(s.labeled_text, s.text) AS text, s.start_time, s.end_time,
                            e.title, e.audio_path
                     FROM segments s
                     JOIN episodes e ON e.id = s.episode_id
@@ -252,35 +361,46 @@ def build_segment_index(korado_only: bool = True, chunk_size: int = 400, overlap
         if not rows:
             return {"built": False, "reason": "No segments in DB"}
 
-        # Group by episode for context window
         from collections import defaultdict
         by_ep: dict = defaultdict(list)
         for r in rows:
             by_ep[r["episode_id"]].append(r)
 
+        chunks_per_ep: Dict[int, List[Dict]] = {}
         texts_to_embed: List[str] = []
-        seg_ids: List[int] = []
 
         for ep_id, segs in by_ep.items():
-            # Build a single episode text for surrounding context
-            full_text = " ".join(s["text"] for s in segs)
-            words = full_text.split()
-            # Sliding window over words
+            # Map each word to its source segment so a chunk's representative
+            # segment (timestamp deep-link) is exact. The previous
+            # full_text.find() scan was O(n²) per chunk and picked a wrong
+            # segment whenever the same phrase appeared twice in an episode.
+            words: List[str] = []
+            word_seg: List[int] = []
+            for si, s in enumerate(segs):
+                seg_words = (s["text"] or "").split()
+                words.extend(seg_words)
+                word_seg.extend([si] * len(seg_words))
+            full_text = " ".join(words)
+            ep_chunks: List[Dict] = []
             for i in range(0, max(1, len(words) - chunk_size + 1), chunk_size - overlap):
                 chunk_words = words[i : i + chunk_size]
                 chunk = " ".join(chunk_words)
                 if len(chunk) < 40:
                     continue
-                # Best matching segment id for this word window
-                char_pos = len(" ".join(words[:i]))
-                best_seg = segs[0]
-                for s in segs:
-                    s_start = full_text.find(s["text"])
-                    if s_start <= char_pos:
-                        best_seg = s
+                rep_seg = segs[word_seg[i]] if word_seg else segs[0]
                 enriched = _contextual_enrich(chunk, full_text[:3000])
+                note = enriched[: -len(chunk)].strip() if enriched.endswith(chunk) else ""
+                # The context note helps retrieval (it goes into the embedding)
+                # but is a model's summary, so the answer model sees only the
+                # transcript: `text` is the chunk, the note is kept apart.
+                ep_chunks.append({
+                    "segment_id": rep_seg["id"],
+                    "text": chunk,
+                    "context_note": note or None,
+                    "start_time": rep_seg["start_time"],
+                })
                 texts_to_embed.append(enriched)
-                seg_ids.append(best_seg["id"])
+            chunks_per_ep[ep_id] = ep_chunks
 
         if not texts_to_embed:
             return {"built": False, "reason": "No chunks produced"}
@@ -288,14 +408,41 @@ def build_segment_index(korado_only: bool = True, chunk_size: int = 400, overlap
         logger.info("Embedding %d segment chunks...", len(texts_to_embed))
         embeddings = _embed_texts(texts_to_embed, prefix="passage")
 
-        conn = get_connection()
-        with atomic_transaction(conn):
-            with get_db_cursor() as cur:
-                for seg_id, emb in zip(seg_ids, embeddings):
-                    cur.execute(
-                        "UPDATE segments SET embedding = %s WHERE id = %s",
-                        (emb.tolist(), seg_id),
-                    )
+        emb_iter = iter(embeddings)
+        # One real transaction: the DELETE and INSERT land atomically, so a
+        # crash mid-rebuild can no longer leave an episode without chunks.
+        with transaction(dict_cursor=False) as cur:
+            ep_ids = list(chunks_per_ep.keys())
+            if ep_ids:
+                cur.execute(
+                    "DELETE FROM segment_chunks WHERE episode_id = ANY(%s)",
+                    (ep_ids,),
+                )
+            rows_to_insert = []
+            for ep_id, ep_chunks in chunks_per_ep.items():
+                for idx, c in enumerate(ep_chunks):
+                    emb = next(emb_iter)
+                    rows_to_insert.append((
+                        ep_id,
+                        c["segment_id"],
+                        idx,
+                        c["text"],
+                        c["context_note"],
+                        c["start_time"],
+                        _to_pgvector_literal(emb),
+                    ))
+            if rows_to_insert:
+                execute_values(
+                    cur,
+                    """
+                    INSERT INTO segment_chunks
+                        (episode_id, segment_id, chunk_index, text, context_note, start_time, embedding)
+                    VALUES %s
+                    """,
+                    rows_to_insert,
+                    template="(%s, %s, %s, %s, %s, %s, %s::vector)",
+                    page_size=500,
+                )
 
         logger.info("Segment index built: %d chunks across %d episodes", len(texts_to_embed), len(by_ep))
         return {"built": True, "chunks": len(texts_to_embed), "episodes": len(by_ep)}
@@ -312,80 +459,41 @@ def _ts_link(url: str, start_sec: float) -> str:
     s = int(start_sec); sep = "&" if "?" in url else "?"
     return f"{url}{sep}t={s}s"
 
-def _rewrite_queries(base_q: str) -> List[str]:
+def _rewrite_queries(base_q: str, conversation_context: str = "") -> List[str]:
+    """Return [primary, *variants]. With a conversation, the primary query is
+    the follow-up rewritten as a standalone question ("a zašto?" → "Zašto
+    Korado misli da …"), so retrieval searches for the right thing."""
     if not ENABLE_MULTI_QUERY or NUM_QUERY_REWRITES <= 0:
         return [base_q]
-
-    # If we're running primarily with Ollama (common in Docker), don't call OpenAI.
-    # This avoids long retries/429s that block the whole /ask request.
-    if os.getenv("LLM_BACKEND", "openai") == "ollama":
-        return [base_q]
-
-    # If there's no usable OpenAI key, also skip.
-    if not os.getenv("OPENAI_API_KEY"):
-        return [base_q]
-
-    client = OpenAI(base_url=os.getenv("OPENAI_BASE_URL"), api_key=os.getenv("OPENAI_API_KEY","no-key"))
-    model = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
-    prompt = (
-        "Preformuliraj upit na hrvatskom u 2 varijante koje bi mogle bolje dohvatiti relevantne odgovore iz razgovora, "
-        "zadržavajući isto značenje. Vrati samo varijante, svaku u zasebnom retku.\n\n"
-        f"Upit: {base_q}"
-    )
-    try:
-        resp = client.chat.completions.create(
-            model=model,
-            messages=[{"role":"user","content":prompt}],
-            temperature=0.3
+    if conversation_context:
+        prompt = (
+            f"Dosadašnji razgovor:\n{conversation_context[-3000:]}\n\n"
+            f"Zadnje pitanje korisnika: {base_q}\n\n"
+            "Napiši zadnje pitanje kao samostalno pitanje (razumljivo bez razgovora) u prvom retku, "
+            f"zatim još {NUM_QUERY_REWRITES} preformulacije u zasebnim retcima. Samo pitanja, bez numeracije."
         )
-        text = resp.choices[0].message.content.strip()
-        variants = [l.strip("-• ").strip() for l in text.splitlines() if l.strip()]
-        base = [base_q]
-        return base + variants[:NUM_QUERY_REWRITES]
+    else:
+        prompt = (
+            f"Preformuliraj upit na hrvatskom u {NUM_QUERY_REWRITES} varijante koje bi mogle bolje dohvatiti "
+            "relevantne dijelove razgovora iz podcasta, zadržavajući isto značenje. "
+            "Vrati samo varijante, svaku u zasebnom retku, bez numeracije.\n\n"
+            f"Upit: {base_q}"
+        )
+    try:
+        text = llm.complete(prompt, max_tokens=1200, effort="low")
+        variants = [l.strip("-•*0123456789.) ").strip() for l in text.splitlines() if l.strip()]
+        variants = [v for v in variants if len(v) > 3]
+        if conversation_context:
+            return variants[: NUM_QUERY_REWRITES + 1] or [base_q]
+        return [base_q] + variants[:NUM_QUERY_REWRITES]
     except Exception:
         return [base_q]
+
 
 def _expand_query_with_hyde(question: str) -> str:
-    """HyDE: generate a short hypothetical answer and embed (q + hypo) for retrieval.
-
-    Uses Ollama if available, otherwise returns original question.
-    """
-    if not ENABLE_HYDE:
-        return question
-
-    llm_backend = os.getenv("LLM_BACKEND", "openai")
-    if llm_backend != "ollama":
-        return question
-
-    try:
-        import requests
-
-        ollama_base_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
-        prompt = (
-            "Zamisli da je u transkriptu već dan dobar odgovor na ovo pitanje. "
-            "Napiši kratak, neutralan odgovor (2-3 rečenice) na hrvatskom, bez izmišljanja konkretnih činjenica.\n\n"
-            f"Pitanje: {question}\n\nOdgovor:"
-        )
-
-        resp = requests.post(
-            f"{ollama_base_url}/api/generate",
-            json={
-                "model": "llama3.2:3b",
-                "prompt": prompt,
-                "stream": False,
-                "options": {"temperature": 0.7, "num_predict": 160},
-            },
-            timeout=12,
-        )
-        if resp.status_code != 200:
-            return question
-        hypo = (resp.json().get("response", "") or "").strip()
-        if not hypo:
-            return question
-        # Combine original query + hypothetical answer for embedding
-        return f"{question}\n\n{hypo}"
-    except Exception:
-        return question
+    """HyDE was only ever wired to Ollama and was a no-op on Claude; retired.
+    Multi-query rewrites cover the same recall gap."""
+    return question
 
 def _mmr_select(query_vec, cand_vecs, top_k, lambda_=0.5):
     cand_idx = list(range(len(cand_vecs)))
@@ -408,53 +516,86 @@ def _mmr_select(query_vec, cand_vecs, top_k, lambda_=0.5):
 
 
 def _to_public_url(audio_path: str) -> str:
-    if not audio_path:
+    """Local mp3 served under /data/audio — only if the file still exists
+    (78 of 122 were deleted after transcription; those links were 404s)."""
+    if not audio_path or not audio_path.startswith("/app/data/"):
         return ""
-    if audio_path.startswith("/app/data/"):
-        return audio_path.replace("/app/data/", "/data/")
-    return audio_path
+    if not Path(audio_path).exists():
+        return ""
+    return audio_path.replace("/app/data/", "/data/")
 
 
 def _classify_query_intent(question: str) -> str:
+    """summary | opinion | factual. Only `summary` changes the pipeline; the
+    other labels go to query traces for analysis."""
     normalized = (question or "").strip().lower()
-    if not normalized:
-        return "factual"
-
-    if any(keyword in normalized for keyword in SUMMARY_INTENT_KEYWORDS):
+    if any(k in normalized for k in SUMMARY_INTENT_KEYWORDS):
         return "summary"
-
-    if any(normalized.startswith(prefix) for prefix in ["opisi", "opisi mi", "ispričaj", "daj mi pregled"]):
-        return "summary"
-
-    if any(keyword in normalized for keyword in EXPLANATION_INTENT_KEYWORDS):
-        return "explanation"
-
-    if any(keyword in normalized for keyword in OPINION_INTENT_KEYWORDS):
+    if any(k in normalized for k in OPINION_INTENT_KEYWORDS):
         return "opinion"
-
-    if len(normalized.split()) >= 18 and normalized.count("?") <= 1:
-        return "summary"
-
     return "factual"
 
 
-EPISODE_HINT_PATTERNS = [
-    re.compile(r"epizod[aeiouy]*\s*(broj\s*)?(?P<num>\d+)", re.IGNORECASE),
-    re.compile(r"\b(?P<num>\d+)\.\s*epizod", re.IGNORECASE),
-    re.compile(r"\bep\.?\s*(?P<num>\d+)\b", re.IGNORECASE),
-    re.compile(r"#(?P<num>\d+)"),
-]
+# Match date fragments like "14-04-2026" or "14.04.2026" or "14/04/2026"
+_EPISODE_DATE_PATTERN = re.compile(
+    r"\b(\d{1,2})\s*[-./]\s*(\d{1,2})\s*[-./]\s*(\d{2,4})\b"
+)
+
+
+def _extract_episode_date(question: str) -> Optional[str]:
+    """Return 'D-M-YYYY' if the question names an episode by its date."""
+    if not question:
+        return None
+    m = _EPISODE_DATE_PATTERN.search(question)
+    if not m:
+        return None
+    day, month, year = m.group(1), m.group(2), m.group(3)
+    if len(year) == 2:
+        year = "20" + year
+    return f"{day}-{month}-{year}"
+
+
+def _resolve_date_hint(date_str: str) -> Optional[str]:
+    """Episode id for a 'D-M-YYYY' date, by air date (titles are inconsistent:
+    'Explora 3-2-2026-', 'Explora 03-02-2026-')."""
+    try:
+        from datetime import date as _d
+        d, m, y = (int(x) for x in date_str.split("-"))
+        with get_db_cursor() as cur:
+            cur.execute("SELECT id FROM episodes WHERE air_date = %s AND status = 'completed' "
+                        "ORDER BY id LIMIT 1", (_d(y, m, d),))
+            row = cur.fetchone()
+            return str(row["id"]) if row else None
+    except Exception:
+        return None
+
+
+def _latest_episode_id() -> Optional[str]:
+    try:
+        with get_db_cursor() as cur:
+            cur.execute("SELECT id FROM episodes WHERE status = 'completed' AND air_date IS NOT NULL "
+                        "ORDER BY air_date DESC LIMIT 1")
+            row = cur.fetchone()
+            return str(row["id"]) if row else None
+    except Exception:
+        return None
 
 
 def _extract_episode_hint(question: str) -> Optional[str]:
+    """Episode named in the question: by date, or "zadnja emisija".
+
+    Numbers ("epizoda 5", "#5") are deliberately NOT used: they were read as the
+    database id, which has nothing to do with broadcast order (id 1 aired
+    30. 12. 2025), so "sažmi epizodu 5" summarised an arbitrary episode."""
     if not question:
         return None
-    for pattern in EPISODE_HINT_PATTERNS:
-        match = pattern.search(question)
-        if match:
-            num = match.groupdict().get("num") or match.group(1)
-            if num:
-                return str(int(num))
+    d = _extract_episode_date(question)
+    if d:
+        return _resolve_date_hint(d)
+    from .periods import parse_period
+    p = parse_period(question)
+    if p and p[0] == "latest":
+        return _latest_episode_id()
     return None
 
 
@@ -470,6 +611,24 @@ def _log_low_quality(question: str, intent: str, reason: str, scores: List[float
         logger.warning("low_quality_rag %s", json.dumps(payload, ensure_ascii=False))
     except Exception:
         logger.warning("low_quality_rag %s", payload)
+
+
+def _relevance_gate(selected_info: List[Dict]) -> List[Dict]:
+    """Drop passages far below the best of their kind (QA pairs and transcript
+    chunks have different similarity scales), keep at least MIN_CONTEXT_ITEMS."""
+    if len(selected_info) <= MIN_CONTEXT_ITEMS:
+        return selected_info
+    best: Dict[str, float] = {}
+    for info in selected_info:
+        src = info["cand"].get("_source", "qa")
+        best[src] = max(best.get(src, -1.0), info["sim"])
+    keep = [i for i in selected_info
+            if i["sim"] >= max(REL_FLOOR, best[i["cand"].get("_source", "qa")] - REL_DROP)]
+    if len(keep) < MIN_CONTEXT_ITEMS:
+        rest = sorted((i for i in selected_info if i not in keep), key=lambda i: i["sim"], reverse=True)
+        keep += rest[: MIN_CONTEXT_ITEMS - len(keep)]
+    order = {id(i): n for n, i in enumerate(selected_info)}
+    return sorted(keep, key=lambda i: order[id(i)])
 
 
 def _build_factual_context(
@@ -494,31 +653,38 @@ def _build_factual_context(
     if selected_info:
         try:
             reranked = _rerank_candidates(question, [info["cand"] for info in selected_info], top_k=TOP_K)
+            if not reranked:
+                # Hard cutoff triggered — all candidates irrelevant, return nothing
+                return [], [], [], "", 0.0
             if reranked:
-                info_map = {info["cand"].get("id"): info for info in selected_info}
+                # Key by (source, id): qa_pairs and segment_chunks IDs both start
+                # at 1, so a bare-id map collides a QA with a segment of the same id.
+                def _ck(c):
+                    return (c.get("_source", "qa"), c.get("id"))
+                info_map = {_ck(info["cand"]): info for info in selected_info}
                 ordered = []
                 seen = set()
                 for cand in reranked:
-                    cid = cand.get("id")
-                    info = info_map.get(cid)
+                    info = info_map.get(_ck(cand))
                     if info:
                         info["cand"] = cand
                         ordered.append(info)
-                        seen.add(cid)
+                        seen.add(_ck(cand))
                 # Append any items that were not included in reranked result to preserve coverage
                 for info in selected_info:
-                    cid = info["cand"].get("id")
-                    if cid not in seen:
+                    if _ck(info["cand"]) not in seen:
                         ordered.append(info)
                 if ordered:
                     selected_info = ordered
         except Exception:
             pass
 
+    selected_info = _relevance_gate(selected_info)
+
     picked: List[Dict] = []
     sims: List[float] = []
     ctx_parts: List[str] = []
-    seen_episodes: Dict[str, Dict] = {}  # audio_path -> best cite entry
+    seen_episodes: Dict[str, Evidence] = {}  # episode -> best Evidence for citation
 
     for rank, info in enumerate(selected_info, start=1):
         cand = info["cand"]
@@ -526,26 +692,31 @@ def _build_factual_context(
         sims.append(sim)
         picked.append(cand)
 
+        ev = Evidence.from_candidate(cand, similarity=sim)
+
         if rank <= MAX_CONTEXT_ITEMS:
-            cite_title = cand.get("title", "Nepoznata epizoda")
-            audio_path = cand.get("audio_path", "")
-            # Deduplicate: keep the highest-sim entry per episode
-            if audio_path not in seen_episodes or sim > seen_episodes[audio_path]["score"]:
-                seen_episodes[audio_path] = {
-                    "title": cite_title,
-                    "url": _to_public_url(audio_path),
-                    "score": sim,
-                    "hhmm": cand.get("hhmm", ""),
-                }
-            snippet = f"[ODGOVOR] {cand.get('answer','').strip()}\n[PITANJE] {cand.get('question','').strip()}"
-            ctx_parts.append(f"[IZVOR {rank}] {cite_title}\n{snippet}\n")
+            ctx_parts.append(ev.to_context_block(rank))
+            # Deduplicate citations: keep the highest-sim evidence per episode
+            key = str(ev.episode_id or ev.audio_path)
+            prev = seen_episodes.get(key)
+            if prev is None or ev.similarity > prev.similarity:
+                seen_episodes[key] = ev
 
-    # Build ranked cite list (one per unique episode, sorted by score)
-    md_cites = sorted(seen_episodes.values(), key=lambda x: x["score"], reverse=True)
-    for i, c in enumerate(md_cites, start=1):
-        c["rank"] = i
+    # Build ranked citation list (one per unique episode, sorted by score)
+    ranked_ev = sorted(seen_episodes.values(), key=lambda e: e.similarity, reverse=True)
+    md_cites = [
+        ev.to_citation(i, ev.public_url() or _to_public_url(ev.audio_path))
+        for i, ev in enumerate(ranked_ev, start=1)
+    ]
 
-    context = ("\n\n".join(ctx_parts))[:MAX_CONTEXT_CHARS]
+    # Whole blocks only: slicing the joined string cut the last passage mid-way.
+    kept, total = [], 0
+    for part in ctx_parts:
+        if total + len(part) > MAX_CONTEXT_CHARS and kept:
+            break
+        kept.append(part)
+        total += len(part) + 2
+    context = "\n\n".join(kept)
     top_sim = max(sims) if sims else 0.0
     return picked, sims, md_cites, context, top_sim
 
@@ -651,6 +822,9 @@ def _get_reranker():
         logger.info("Loaded re-ranker: %s", model_name)
     return _reranker
 
+RERANK_MIN_SCORE = float(os.getenv("RERANK_MIN_SCORE", "-2.0"))
+RERANK_HARD_CUTOFF = float(os.getenv("RERANK_HARD_CUTOFF", "-4.0"))
+
 def _rerank_candidates(question: str, candidates: List[Dict], top_k: int = 5) -> List[Dict]:
     if (not ENABLE_RERANK) or (not candidates):
         return candidates[:top_k]
@@ -665,336 +839,323 @@ def _rerank_candidates(question: str, candidates: List[Dict], top_k: int = 5) ->
         for i, cand in enumerate(candidates):
             cand["rerank_score"] = float(scores[i])
             cand["original_rank"] = i + 1
+
         reranked = sorted(candidates, key=lambda x: x.get("rerank_score", -1e9), reverse=True)
-        return reranked[:top_k]
+
+        # Log scores for tuning
+        for c in reranked:
+            logger.info("Rerank score=%.3f ep=%s q=%.60s", c["rerank_score"], c.get("episode_id"), c.get("question", ""))
+
+        best_score = reranked[0].get("rerank_score", -1e9) if reranked else -1e9
+
+        # If even the best candidate is clearly irrelevant, return nothing — let FAST_FAIL handle it
+        if best_score < RERANK_HARD_CUTOFF:
+            logger.info("Reranker: best score %.3f below hard cutoff %.1f — returning no candidates", best_score, RERANK_HARD_CUTOFF)
+            return []
+
+        # Filter out candidates below soft minimum score, keep at least 1
+        above = [c for c in reranked if c.get("rerank_score", -1e9) >= RERANK_MIN_SCORE]
+        filtered = above[:top_k] if above else reranked[:1]
+        logger.info("Reranker kept %d/%d candidates (min_score=%.1f)", len(filtered), len(reranked), RERANK_MIN_SCORE)
+        return filtered
     except Exception as e:
         logger.warning("Re-ranking failed (%s). Falling back to original ranking.", e)
         return candidates[:top_k]
 
 # --- Answer validation (lightweight, fast) ---
-def _validate_answer(answer: str, picked_sources: List[Dict]) -> Dict:
-    """Heuristic validation: checks overlap between answer sentences and sources.
+_DISCLAIMER_MARKERS = (
+    "smatram", "vjerujem", "vjerujem da", "moja interpretacija",
+    "moje tumačenje", "zaključujem", "pretpostavljam", "moj dojam",
+    "moja procjena", "po mom mišljenju", "po mojem mišljenju",
+    "moj stav", "na temelju mog", "iz mog iskustva", "moja ekstrapolacija",
+)
 
-    This avoids adding heavy MNLI models in Docker by default.
-    Returns a support ratio and suggested confidence label.
+
+def _has_disclaimer(sentence_lc: str) -> bool:
+    return any(m in sentence_lc for m in _DISCLAIMER_MARKERS)
+
+
+def _validate_answer(answer: str, picked_sources: List[Dict], answer_mode: str = "grounded") -> Dict:
+    """Heuristic validation: checks token overlap between answer sentences and sources.
+
+    Adds mode-aware enforcement for extrapolated answers:
+      * grounded     — same as before; ratio thresholds drive label
+      * extrapolated — unsupported sentences are tolerated ONLY if they contain
+                       disclaimer markers ("smatram", "vjerujem", ...). Naked
+                       (unsupported AND undisclaimed) sentences degrade the label.
+      * socratic     — skipped (no factual claims to validate)
     """
-    if (not ENABLE_ANSWER_VALIDATION) or (not answer) or (not picked_sources):
-        return {"support_ratio": None, "validation": None}
+    if answer_mode == "socratic":
+        return {"support_ratio": None, "validation": None, "mode_compliant": True}
+
+    if (not ENABLE_ANSWER_VALIDATION) or (not answer):
+        return {"support_ratio": None, "validation": None, "mode_compliant": True}
 
     try:
-        import re
-
         src_text = " ".join(
-            [f"{s.get('question','')} {s.get('answer','')}" for s in picked_sources[:5]]
+            [f"{s.get('question','')} {s.get('answer','')}" for s in (picked_sources or [])[:5]]
         ).lower()
 
         sentences = [s.strip() for s in re.split(r"[\.!?]", answer) if len(s.strip()) >= 20]
         if not sentences:
-            return {"support_ratio": None, "validation": None}
+            return {"support_ratio": None, "validation": None, "mode_compliant": True}
 
         supported = 0
+        disclaimed_unsupported = 0
+        naked_unsupported = 0
         for sent in sentences:
-            tokens = [t for t in re.findall(r"[0-9A-Za-zÀ-ž]{4,}", sent.lower()) if len(t) >= 4]
+            sent_lc = sent.lower()
+            tokens = [t for t in re.findall(r"[0-9A-Za-zÀ-ž]{4,}", sent_lc) if len(t) >= 4]
             if not tokens:
                 continue
-            hits = sum(1 for t in set(tokens) if t in src_text)
-            if hits >= max(2, int(0.25 * len(set(tokens)))):
+            is_supported = False
+            if src_text:
+                hits = sum(1 for t in set(tokens) if t in src_text)
+                if hits >= max(2, int(0.25 * len(set(tokens)))):
+                    is_supported = True
+            if is_supported:
                 supported += 1
+            elif _has_disclaimer(sent_lc):
+                disclaimed_unsupported += 1
+            else:
+                naked_unsupported += 1
 
-        ratio = supported / max(1, len(sentences))
+        n = max(1, len(sentences))
+        ratio = supported / n
+        naked_ratio = naked_unsupported / n
+
+        if answer_mode == "extrapolated":
+            mode_compliant = naked_ratio <= 0.25
+            if mode_compliant:
+                label = "utemeljeno (ekstrapolacija)" if (supported + disclaimed_unsupported) / n >= 0.7 else "slabo utemeljeno (ekstrapolacija)"
+            else:
+                label = "neutemeljeno (ekstrapolacija bez markera)"
+            return {
+                "support_ratio": round(ratio, 3),
+                "naked_unsupported_ratio": round(naked_ratio, 3),
+                "validation": label,
+                "mode_compliant": mode_compliant,
+            }
+
+        if not picked_sources:
+            return {"support_ratio": None, "validation": None, "mode_compliant": True}
+
         if ratio >= 0.66:
             label = "utemeljeno"
         elif ratio >= 0.33:
             label = "slabo utemeljeno"
         else:
             label = "neutemeljeno"
-        return {"support_ratio": ratio, "validation": label}
+        return {
+            "support_ratio": round(ratio, 3),
+            "validation": label,
+            "mode_compliant": True,
+        }
     except Exception:
-        return {"support_ratio": None, "validation": None}
+        return {"support_ratio": None, "validation": None, "mode_compliant": True}
 
-def _generate(system, user, use_sft=False):
-    llm_backend = os.getenv("LLM_BACKEND", "openai")  # openai | ollama
-    
-    if llm_backend == "ollama":
-        # OPTIMIZATION: Model routing based on query complexity
-        # Use smaller 3B model for simple queries, 8B for complex ones
-        import requests
-        # In Docker, OLLAMA often runs on the host.
-        # Use host.docker.internal by default for container->host reachability.
-        ollama_base_url = os.getenv("OLLAMA_BASE_URL", "http://host.docker.internal:11434")
+def _generate(system, user, use_sft=False, max_tokens=1024, token_callback=None, cache_prefix=None):
+    """Generate the final answer (streams to token_callback when given). See app/llm.py.
+    Raises llm.LLMFailure on API errors."""
+    cb = (lambda t: token_callback(_latin(t))) if token_callback else None
+    return _latin(llm.generate(system, user, max_tokens=max_tokens,
+                               token_callback=cb, cache_prefix=cache_prefix))
 
-        # Allow overriding request timeouts since CPU-only generation can exceed 60s.
-        # Note: requests' timeout applies to both connect+read when passed as a single number.
-        ollama_timeout_small = int(os.getenv("OLLAMA_TIMEOUT_SMALL", "180"))
-        ollama_timeout_large = int(os.getenv("OLLAMA_TIMEOUT_LARGE", "600"))
-        
-        # CPU-only Ollama can be slow; prefer a small model for answering unless overridden.
-        # You can force a larger model by setting OLLAMA_MODEL explicitly.
-        default_answer_model = os.getenv("OLLAMA_ANSWER_MODEL", "llama3.2:3b")
-        # Prefer a dedicated answer model (fast) and only fall back to OLLAMA_MODEL.
-        ollama_model = os.getenv("OLLAMA_ANSWER_MODEL") or os.getenv("OLLAMA_MODEL") or default_answer_model
-        timeout = ollama_timeout_large if ollama_model != "llama3.2:3b" else ollama_timeout_small
-        logger.debug("Using Ollama model for answering: %s (timeout=%s)", ollama_model, timeout)
-        
-        prompt = f"{system}\n\nUser: {user}\n\nAssistant:"
-        logger.info("Ollama request starting (model=%s, timeout=%s)", ollama_model, timeout)
+def _generate_stream(system, user, use_sft=False, max_tokens=1024):
+    """Stream answer tokens (text only)."""
+    try:
+        for tok in llm.stream(user, system, max_tokens=max_tokens,
+                              effort=os.getenv("ANSWER_EFFORT", "low")):
+            yield _latin(tok)
+    except Exception as e:
+        logger.error("Streaming error: %s", e)
+        yield "Greška pri generiranju odgovora. Pokušaj ponovno za minutu."
 
-        try:
-            response = requests.post(
-                f"{ollama_base_url}/api/generate",
-                json={
-                    "model": ollama_model,
-                    "prompt": prompt,
-                    "stream": False,
-                    "options": {
-                        "temperature": 0.2,
-                        "num_predict": OLLAMA_NUM_PREDICT
-                    }
-                },
-                timeout=timeout
-            )
-            
-            logger.info("Ollama request finished (status=%s)", response.status_code)
+_FOLD_TABLE = str.maketrans("čćžšđ", "cczsd")
+# Must match the expressions of the GIN indexes in migration 0011 exactly.
+_QA_FTS = "to_tsvector('simple', translate(lower(qa.question || ' ' || qa.answer), 'čćžšđ', 'cczsd'))"
+_SC_FTS = "to_tsvector('simple', translate(lower(sc.text), 'čćžšđ', 'cczsd'))"
+# Extraction leftovers like "Nije direktno odgovoren u transkriptu…" are not answers.
+_QA_NOT_JUNK = r"qa.answer !~* '^\s*(nije (direktno |jasno |izravno )?odgovor|nema (jasnog |izravnog )?odgovor|odgovor nije)'"
 
-            if response.status_code == 200:
-                return response.json().get("response", "").strip()
-            else:
-                logger.error(f"Ollama error: {response.status_code}")
-                return "Nisam mogao generirati odgovor zbog tehničkih poteškoća."
-        except requests.exceptions.ReadTimeout as e:
-            fallback_tokens = max(64, OLLAMA_NUM_PREDICT // 2)
-            logger.warning("Ollama timeout after %ss. Retrying with num_predict=%s", timeout, fallback_tokens)
-            try:
-                response = requests.post(
-                    f"{ollama_base_url}/api/generate",
-                    json={
-                        "model": ollama_model,
-                        "prompt": prompt[:MAX_CONTEXT_CHARS],
-                        "stream": False,
-                        "options": {
-                            "temperature": 0.2,
-                            "num_predict": fallback_tokens
-                        }
-                    },
-                    timeout=timeout
-                )
-                logger.info("Ollama fallback finished (status=%s)", response.status_code)
-                if response.status_code == 200:
-                    return response.json().get("response", "").strip()
-                logger.error(f"Ollama fallback error: {response.status_code}")
-                return "Nisam mogao generirati odgovor zbog tehničkih poteškoća."
-            except Exception as e2:
-                logger.error(f"Ollama fallback generation error: {e2}")
-                return f"Greška pri generiranju odgovora: {str(e2)}"
-        except Exception as e:
-            logger.error(f"Ollama generation error: {e}")
-            return f"Greška pri generiranju odgovora: {str(e)}"
-
-    elif llm_backend == "anthropic":
-        import anthropic as _anthropic
-        api_key = os.getenv("ANTHROPIC_API_KEY")
-        if not api_key:
-            logger.error("ANTHROPIC_API_KEY not set")
-            return "Greška: ANTHROPIC_API_KEY nije postavljen."
-        try:
-            client = _anthropic.Anthropic(api_key=api_key)
-            model = os.getenv("ANTHROPIC_MODEL", "claude-haiku-4-5-20251001")
-            msg = client.messages.create(
-                model=model,
-                max_tokens=1024,
-                system=system,
-                messages=[{"role": "user", "content": user}],
-            )
-            return msg.content[0].text.strip()
-        except Exception as e:
-            logger.error(f"Anthropic generation error: {e}")
-            return f"Greška pri generiranju odgovora: {str(e)}"
-
-    else:
-        # OpenAI (default)
-        api_key = os.getenv("OPENAI_API_KEY")
-        if not api_key:
-            logger.error("OPENAI_API_KEY not set")
-            return "Greška: OPENAI_API_KEY nije postavljen."
-        try:
-            client = OpenAI(
-                base_url=os.getenv("OPENAI_BASE_URL"),
-                api_key=api_key,
-            )
-            model = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
-            resp = client.chat.completions.create(
-                model=model,
-                messages=[
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": user},
-                ],
-                temperature=0.3,
-                max_tokens=1024,
-            )
-            return resp.choices[0].message.content.strip()
-        except Exception as e:
-            logger.error(f"OpenAI generation error: {e}")
-            return f"Greška pri generiranju odgovora: {str(e)}"
+_KW_STOP = set("""
+sto sta što šta kako zasto zašto koji koja koje kojeg kojem kojoj kada kad gdje koliko
+je li da ne se su sam si smo ste bi bih bio bila bilo biti ima imas imam nema
+mi ti on ona ono oni one me te ga mu joj nam vam ih
+to ta taj tog tom toj ovo ova ovaj ove ovog ovom ono onaj tome toga tim
+od do za na u o s sa iz po pri kod nad pod uz kroz prema bez oko izmedu
+ali ili pa a i te jer ako dok kao vec jos samo bas
+korado korada koradu koradom korlevic explora explori explore emisija emisiji emisije
+kaze kazes kazao rekao rekla rece reci govorio govori govoris pricao prica pricas spominjao
+misli mislis mislite misljenje smatras smatra stav stavovi stavu tvoj tvoja tvoje tvom tvome njegov
+mozes moze mogu treba trebam trebao zelim zanima molim objasni opisi
+opcenito uopce nesto nekako jako vrlo puno vise manje sve svi sva svoj svoje
+napraviti napravi napravio napravila uraditi uciniti dobiti imati ici doci znati znas zna
+kazati vidjeti vidis misliti najbolji najbolja najbolje bolje bolji dobar dobra dobro novi nova novo
+veliki velika malo mali danas sada uvijek nikad zapravo stvar stvari nacin nacinu primjer dali jeli jel
+""".split())
 
 
-def _generate_stream(system, user, use_sft=False):
-    """Stream LLM response token-by-token for better UX."""
-    llm_backend = os.getenv("LLM_BACKEND", "openai")
-    
-    if llm_backend == "ollama":
-        import requests
-        ollama_base_url = os.getenv("OLLAMA_BASE_URL", "http://host.docker.internal:11434")
+def _query_stems(question: str) -> List[str]:
+    """Meaningful words of the question, diacritics folded, cut to a crude
+    stem (Croatian inflects endings): "kriptovalutama" → kriptovaluta,
+    "djecu" → djec, "Kini" → kin."""
+    words = re.findall(r"[a-z0-9]+", (question or "").lower().translate(_FOLD_TABLE))
+    stems: List[str] = []
+    for w in words:
+        if len(w) < 3 or w in _KW_STOP or w.isdigit():
+            continue
+        if len(w) >= 5:
+            stem = w[: max(4, len(w) - 2)]
+        elif len(w) == 4:
+            stem = w[:3]
+        else:
+            stem = w
+        if stem not in stems:
+            stems.append(stem)
+    return stems[:8]
 
-        ollama_timeout_small = int(os.getenv("OLLAMA_TIMEOUT_SMALL", "180"))
-        ollama_timeout_large = int(os.getenv("OLLAMA_TIMEOUT_LARGE", "600"))
 
-        default_answer_model = os.getenv("OLLAMA_ANSWER_MODEL", "llama3.2:3b")
-        # Prefer a dedicated answer model (fast) and only fall back to OLLAMA_MODEL.
-        ollama_model = os.getenv("OLLAMA_ANSWER_MODEL") or os.getenv("OLLAMA_MODEL") or default_answer_model
-        timeout = ollama_timeout_large if ollama_model != "llama3.2:3b" else ollama_timeout_small
-        logger.debug("Using Ollama model for streaming: %s (timeout=%s)", ollama_model, timeout)
-        
-        prompt = f"{system}\n\nUser: {user}\n\nAssistant:"
-        logger.info("Ollama streaming request starting (model=%s, timeout=%s)", ollama_model, timeout)
+def _keyword_tsquery(question: str) -> Optional[str]:
+    """OR-query of the question's stems as prefixes. The old plainto_tsquery
+    ANDed every word incl. "sto"/"korado", so 9 of 135 real questions matched
+    anything."""
+    stems = _query_stems(question)
+    return " | ".join(f"{t}:*" for t in stems) if stems else None
 
-        try:
-            response = requests.post(
-                f"{ollama_base_url}/api/generate",
-                json={
-                    "model": ollama_model,
-                    "prompt": prompt,
-                    "stream": True,  # ENABLE STREAMING
-                    "options": {
-                        "temperature": 0.2,
-                        "num_predict": OLLAMA_NUM_PREDICT
-                    }
-                },
-                stream=True,
-                timeout=timeout
-            )
-            
-            logger.info("Ollama streaming request finished (status=%s)", response.status_code)
 
-            if response.status_code == 200:
-                for line in response.iter_lines():
-                    if line:
-                        try:
-                            chunk = json.loads(line)
-                            if 'response' in chunk and chunk['response']:
-                                yield chunk['response']
-                        except json.JSONDecodeError:
-                            continue
-            else:
-                logger.error(f"Ollama streaming error: {response.status_code}")
-                yield "Nisam mogao generirati odgovor zbog tehničkih poteškoća."
-                
-        except Exception as e:
-            logger.error(f"Ollama streaming error: {e}")
-            yield f"Greška pri generiranju odgovora: {str(e)}"
+def _mentions(text: str, stems: List[str]) -> bool:
+    folded = (text or "").lower().translate(_FOLD_TABLE)
+    return any(re.search(r"\b" + re.escape(s), folded) for s in stems)
 
-    elif llm_backend == "anthropic":
-        import anthropic as _anthropic
-        api_key = os.getenv("ANTHROPIC_API_KEY")
-        if not api_key:
-            yield "Greška: ANTHROPIC_API_KEY nije postavljen."
-            return
-        try:
-            client = _anthropic.Anthropic(api_key=api_key)
-            model = os.getenv("ANTHROPIC_MODEL", "claude-haiku-4-5-20251001")
-            with client.messages.stream(
-                model=model,
-                max_tokens=1024,
-                system=system,
-                messages=[{"role": "user", "content": user}],
-            ) as stream:
-                for text in stream.text_stream:
-                    yield text
-        except Exception as e:
-            logger.error(f"Anthropic streaming error: {e}")
-            yield f"Greška pri generiranju odgovora: {str(e)}"
 
-    else:
-        # OpenAI streaming
-        api_key = os.getenv("OPENAI_API_KEY")
-        if not api_key:
-            yield "Greška: OPENAI_API_KEY nije postavljen."
-            return
-        try:
-            client = OpenAI(base_url=os.getenv("OPENAI_BASE_URL"), api_key=api_key)
-            model = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
-            with client.chat.completions.create(
-                model=model,
-                messages=[
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": user},
-                ],
-                temperature=0.3,
-                max_tokens=1024,
-                stream=True,
-            ) as stream:
-                for chunk in stream:
-                    delta = chunk.choices[0].delta.content
-                    if delta:
-                        yield delta
-        except Exception as e:
-            logger.error(f"OpenAI streaming error: {e}")
-            yield f"Greška pri generiranju odgovora: {str(e)}"
+def _date_clause(date_range) -> Tuple[str, tuple]:
+    if not date_range:
+        return "", ()
+    return " AND e.air_date BETWEEN %s AND %s", (date_range[0], date_range[1])
 
-def _segment_vector_search(q_vec, top_k: int, korado_only: bool) -> List[Dict]:
-    """Search the raw segment embedding index for transcript-level context.
 
-    Returns results in the same shape as QA pairs so they can be fused with RRF.
-    Segments that have no embedding yet are silently skipped.
-    """
+def _order_by_distance(col: str, filtered: bool) -> str:
+    # With a WHERE filter, pgvector 0.5's HNSW scan returns its ~40 nearest rows
+    # and THEN filters, so a date-limited search could come back nearly empty.
+    # "+ 0" stops the planner from using the index; an exact scan over a few
+    # thousand rows takes milliseconds.
+    return f"({col} <=> %s::vector) + 0" if filtered else f"{col} <=> %s::vector"
+
+
+def _segment_vector_search(q_vec, top_k: int, korado_only: bool = True,
+                           date_range=None, episode_ids=None) -> List[Dict]:
+    """Transcript chunks nearest to the query. `korado_only` is accepted for
+    compatibility; there is no per-speaker filtering at chunk level (all
+    episodes have speaker_filtered=TRUE, which only means "ingested")."""
+    dsql, dparams = _date_clause(date_range)
+    esql, eparams = ("", ())
+    if episode_ids:
+        esql, eparams = " AND sc.episode_id = ANY(%s)", (list(episode_ids),)
+    filtered = bool(dsql or esql)
+    qv = q_vec.tolist()
     try:
         with get_db_cursor() as cur:
-            qv_list = q_vec.tolist()
-            if korado_only:
-                cur.execute("""
-                    SELECT
-                        s.id,
-                        s.episode_id,
-                        s.text AS answer,
-                        '' AS question,
-                        e.title,
-                        e.audio_path,
-                        s.start_time,
-                        1 - (s.embedding <=> %s::vector) AS similarity
-                    FROM segments s
-                    JOIN episodes e ON e.id = s.episode_id
-                    WHERE s.embedding IS NOT NULL
-                      AND e.speaker_filtered = TRUE
-                    ORDER BY s.embedding <=> %s::vector
-                    LIMIT %s
-                """, (qv_list, qv_list, top_k))
-            else:
-                cur.execute("""
-                    SELECT
-                        s.id,
-                        s.episode_id,
-                        s.text AS answer,
-                        '' AS question,
-                        e.title,
-                        e.audio_path,
-                        s.start_time,
-                        1 - (s.embedding <=> %s::vector) AS similarity
-                    FROM segments s
-                    JOIN episodes e ON e.id = s.episode_id
-                    WHERE s.embedding IS NOT NULL
-                    ORDER BY s.embedding <=> %s::vector
-                    LIMIT %s
-                """, (qv_list, qv_list, top_k))
-            rows = cur.fetchall()
-            # Mark as segment source so downstream can distinguish
-            results = []
-            for r in rows:
-                d = dict(r)
-                d["_source"] = "segment"
-                results.append(d)
-            return results
+            cur.execute(f"""
+                SELECT sc.id, sc.episode_id, sc.text AS answer, '' AS question,
+                       sc.embedding, e.title, e.audio_path, e.audio_url, e.air_date,
+                       sc.start_time, 1 - (sc.embedding <=> %s::vector) AS similarity
+                FROM segment_chunks sc
+                JOIN episodes e ON e.id = sc.episode_id
+                WHERE sc.embedding IS NOT NULL{dsql}{esql}
+                ORDER BY {_order_by_distance('sc.embedding', filtered)}
+                LIMIT %s
+            """, (qv, *dparams, *eparams, qv, top_k))
+            return [dict(r, _source="segment") for r in cur.fetchall()]
     except Exception as e:
         logger.warning("Segment vector search failed: %s", e)
         return []
+
+
+def _qa_vector_search(q_vec, top_k: int, date_range=None, episode_ids=None) -> List[Dict]:
+    dsql, dparams = _date_clause(date_range)
+    esql, eparams = ("", ())
+    if episode_ids:
+        esql, eparams = " AND qa.episode_id = ANY(%s)", (list(episode_ids),)
+    filtered = bool(dsql or esql)
+    qv = q_vec.tolist()
+    with get_db_cursor() as cur:
+        cur.execute(f"""
+            SELECT qa.id, qa.episode_id, qa.question, qa.answer, qa.embedding,
+                   e.title, e.audio_path, e.audio_url, e.air_date, qa.start_time,
+                   1 - (qa.embedding <=> %s::vector) AS similarity
+            FROM qa_pairs qa
+            JOIN episodes e ON e.id = qa.episode_id
+            WHERE qa.embedding IS NOT NULL AND {_QA_NOT_JUNK}{dsql}{esql}
+            ORDER BY {_order_by_distance('qa.embedding', filtered)}
+            LIMIT %s
+        """, (qv, *dparams, *eparams, qv, top_k))
+        return [dict(r, _source="qa") for r in cur.fetchall()]
+
+
+def _keyword_search(question: str, top_k: int, date_range=None) -> Tuple[List[Dict], List[Dict]]:
+    """Keyword hits in QA pairs and in transcript chunks, best first."""
+    tsq = _keyword_tsquery(question)
+    if not tsq:
+        return [], []
+    dsql, dparams = _date_clause(date_range)
+    qa_rows, sc_rows = [], []
+    try:
+        with get_db_cursor() as cur:
+            cur.execute(f"""
+                SELECT qa.id, qa.episode_id, qa.question, qa.answer, qa.embedding,
+                       e.title, e.audio_path, e.audio_url, e.air_date, qa.start_time,
+                       ts_rank_cd({_QA_FTS}, to_tsquery('simple', %s)) AS rank
+                FROM qa_pairs qa
+                JOIN episodes e ON e.id = qa.episode_id
+                WHERE {_QA_FTS} @@ to_tsquery('simple', %s) AND {_QA_NOT_JUNK}{dsql}
+                ORDER BY rank DESC
+                LIMIT %s
+            """, (tsq, tsq, *dparams, top_k))
+            qa_rows = [dict(r, _source="qa") for r in cur.fetchall()]
+            cur.execute(f"""
+                SELECT sc.id, sc.episode_id, '' AS question, sc.text AS answer, sc.embedding,
+                       e.title, e.audio_path, e.audio_url, e.air_date, sc.start_time,
+                       ts_rank_cd({_SC_FTS}, to_tsquery('simple', %s)) AS rank
+                FROM segment_chunks sc
+                JOIN episodes e ON e.id = sc.episode_id
+                WHERE {_SC_FTS} @@ to_tsquery('simple', %s){dsql}
+                ORDER BY rank DESC
+                LIMIT %s
+            """, (tsq, tsq, *dparams, top_k))
+            sc_rows = [dict(r, _source="segment") for r in cur.fetchall()]
+    except Exception as e:
+        logger.warning("Keyword search failed: %s", e)
+    return qa_rows, sc_rows
+
+
+def _hybrid_search(question: str, q_vec, top_k: int, korado_only: bool = True,
+                   date_range=None, episode_ids=None):
+    """QA-pair vectors + transcript-chunk vectors + keyword hits, fused with
+    Reciprocal Rank Fusion: score = Σ w / (60 + rank).
+
+    The lists are weighted equally (keyword half). Earlier weights (0.55 QA,
+    0.25 chunks) meant chunk rank 1 scored below QA rank 40, so transcript
+    text never reached the answer (measured 18. 11. 2026: 0 of 40)."""
+    qa_vec = _qa_vector_search(q_vec, top_k, date_range, episode_ids)
+    seg_vec = _segment_vector_search(q_vec, top_k, korado_only, date_range, episode_ids)
+    kw_qa, kw_seg = ([], []) if episode_ids else _keyword_search(question, top_k // 2, date_range)
+
+    def _rid(r):
+        return (r.get("_source", "qa"), r["id"])
+
+    k = 60
+    scores: Dict[tuple, float] = {}
+    rows: Dict[tuple, Dict] = {}
+    for lst, w in ((qa_vec, 1.0), (seg_vec, 1.0), (kw_qa, 0.5), (kw_seg, 0.5)):
+        for rank, r in enumerate(lst, start=1):
+            rid = _rid(r)
+            scores[rid] = scores.get(rid, 0.0) + w / (k + rank)
+            rows.setdefault(rid, r)
+    merged = sorted(rows.values(), key=lambda r: scores[_rid(r)], reverse=True)
+    logger.debug("Hybrid search: %d qa + %d seg + %d/%d kw = %d", len(qa_vec), len(seg_vec),
+                 len(kw_qa), len(kw_seg), len(merged))
+    return merged[:top_k]
 
 
 def _fetch_segments_chronological(episode_id: int, limit: int, korado_only: bool) -> list:
@@ -1045,140 +1206,19 @@ def _build_chronological_summary_context(segments: list, episode_title: str, aud
     return picked, [1.0] * len(picked), md_cites, context, 1.0
 
 
-def _hybrid_search(question: str, q_vec, top_k: int, korado_only: bool):
-    """Hybrid search: QA vector + QA keyword + raw segment vector, fused with RRF.
-
-    Three sources give maximum coverage:
-    - QA pairs (explicit host→Korado pairs)
-    - Keyword search on QA pairs (exact phrase matches)
-    - Raw segment embeddings (narrative, opinions, anything not in Q&A form)
-    """
-    
-    # 1. Vector search results
-    vector_results = []
-    with get_db_cursor() as cur:
-        qv_list = q_vec.tolist()
-        
-        if korado_only:
-            # Only return QA pairs from episodes where speaker diarization
-            # filtered to the guest (Korado) — ensuring answers are his alone.
-            cur.execute("""
-                SELECT
-                    qa.id,
-                    qa.episode_id,
-                    qa.question,
-                    qa.answer,
-                    e.title,
-                    e.audio_path,
-                    1 - (qa.embedding <=> %s::vector) as similarity
-                FROM qa_pairs qa
-                JOIN episodes e ON e.id = qa.episode_id
-                WHERE qa.embedding IS NOT NULL
-                  AND e.speaker_filtered = TRUE
-                ORDER BY qa.embedding <=> %s::vector
-                LIMIT %s
-            """, (qv_list, qv_list, top_k))
-        else:
-            cur.execute("""
-                SELECT
-                    qa.id,
-                    qa.episode_id,
-                    qa.question,
-                    qa.answer,
-                    e.title,
-                    e.audio_path,
-                    1 - (qa.embedding <=> %s::vector) as similarity
-                FROM qa_pairs qa
-                JOIN episodes e ON e.id = qa.episode_id
-                WHERE qa.embedding IS NOT NULL
-                ORDER BY qa.embedding <=> %s::vector
-                LIMIT %s
-            """, (qv_list, qv_list, top_k))
-        
-        vector_results = cur.fetchall()
-    
-    # 2. Full-text keyword search using PostgreSQL tsvector
-    keyword_results = []
-    with get_db_cursor() as cur:
-        # Use Croatian text search configuration
-        cur.execute("""
-            SELECT 
-                qa.id,
-                qa.episode_id,
-                qa.question,
-                qa.answer,
-                e.title,
-                e.audio_path,
-                ts_rank(
-                    to_tsvector('simple', qa.question || ' ' || qa.answer), 
-                    plainto_tsquery('simple', %s)
-                ) as rank
-            FROM qa_pairs qa
-            JOIN episodes e ON e.id = qa.episode_id
-            WHERE to_tsvector('simple', qa.question || ' ' || qa.answer) @@ 
-                  plainto_tsquery('simple', %s)
-            ORDER BY rank DESC
-            LIMIT %s
-        """, (question, question, top_k))
-        keyword_results = cur.fetchall()
-    
-    # 3. Raw segment vector search (captures narrative not in Q&A pairs)
-    segment_results = _segment_vector_search(q_vec, top_k, korado_only)
-
-    # 4. Merge using Reciprocal Rank Fusion (RRF)
-    # RRF formula: score(d) = sum(1 / (k + rank(d))) where k=60 is standard
-    # Weights: 55% QA vector, 25% segment vector, 20% keyword
-    k = 60
-    scores = {}
-
-    for rank, result in enumerate(vector_results, start=1):
-        rid = ("qa", result["id"])
-        scores[rid] = scores.get(rid, 0) + (1.0 / (k + rank)) * 0.55
-
-    for rank, result in enumerate(keyword_results, start=1):
-        rid = ("qa", result["id"])
-        scores[rid] = scores.get(rid, 0) + (1.0 / (k + rank)) * 0.20
-
-    for rank, result in enumerate(segment_results, start=1):
-        rid = ("seg", result["id"])
-        scores[rid] = scores.get(rid, 0) + (1.0 / (k + rank)) * 0.25
-
-    # Merge results — use composite (source, id) keys to avoid collisions between
-    # qa_pairs and segments tables (both use sequential integer IDs starting at 1)
-    merged = []
-    seen_ids = set()
-
-    for result in vector_results + keyword_results + segment_results:
-        source = result.get("_source", "qa")
-        rid = (source, result["id"])
-        if rid not in seen_ids:
-            seen_ids.add(rid)
-            merged.append(result)
-
-    # Sort by RRF score using composite key
-    merged.sort(key=lambda x: scores.get((x.get("_source", "qa"), x["id"]), 0), reverse=True)
-
-    logger.debug(f"Hybrid search: {len(vector_results)} vector + {len(keyword_results)} keyword + {len(segment_results)} segment = {len(merged)} merged")
-    return merged[:top_k]
-
 def _generate_suggestions(question: str, answer: str) -> list:
-    """Generate 3 follow-up questions based on the Q&A exchange."""
+    """3 follow-up questions. `answer` may be the answer or the retrieved
+    passages (ask() runs this in parallel with generation)."""
     api_key = os.getenv("ANTHROPIC_API_KEY")
     if not api_key:
         return []
     try:
-        import anthropic as _anthropic
-        client = _anthropic.Anthropic(api_key=api_key)
-        msg = client.messages.create(
-            model=os.getenv("ANTHROPIC_MODEL", "claude-haiku-4-5-20251001"),
-            max_tokens=200,
-            messages=[{"role": "user", "content": (
-                f"Na temelju ovog pitanja i odgovora, predloži točno 3 kratka follow-up pitanja na hrvatskom jeziku. "
-                f"Vrati SAMO JSON array s 3 stringa, bez objašnjenja.\n\n"
-                f"Pitanje: {question}\nOdgovor: {answer[:400]}"
-            )}],
+        raw = llm.complete(
+            "Korisnik je postavio pitanje o podcastu Explora. Na temelju pitanja i izvora predloži točno 3 "
+            "kratka pitanja za nastavak razgovora, na hrvatskom. Vrati SAMO JSON array s 3 stringa.\n\n"
+            f"Pitanje: {question}\nIzvori: {answer[:1500]}",
+            max_tokens=400, effort="low",
         )
-        raw = msg.content[0].text.strip()
         match = re.search(r'\[.*\]', raw, re.DOTALL)
         if match:
             suggestions = json.loads(match.group(0))
@@ -1188,504 +1228,819 @@ def _generate_suggestions(question: str, answer: str) -> list:
     return []
 
 
-def ask(question: str, korado_only: bool | None = None, session_id: str = "default") -> Dict:
+# Answers depend on the LLM backend/models and retrieval thresholds, not just
+# the question — bake a config fingerprint into the key so changing e.g.
+# LLM_BACKEND or ANTHROPIC_MODEL stops serving answers generated under the old
+# config (previously that required a manual version bump + cache flush).
+# Keeps the "qa:v*" prefix so existing flush globs still match.
+_CACHE_CONFIG_FINGERPRINT = hashlib.md5("|".join([
+    llm.model_name(), os.getenv("ANSWER_EFFORT", "low"),
+    EMB_MODEL,
+    str(TOP_K), str(MAX_CONTEXT_CHARS), str(MAX_CONTEXT_ITEMS), str(REL_DROP), str(REL_FLOOR), "v6",
+]).encode()).hexdigest()[:8]
+
+
+def _build_cache_key(question: str, korado_only: bool, mode: str = "korado") -> str:
+    # v6 — verbatim evidence, period filter. The knowledge version is part of
+    # the key so a rebuild (new episodes, cards, principles) retires old answers
+    # at once instead of after the 1 h TTL. Today's date too: "ove jeseni" and
+    # "zadnja emisija" mean something else tomorrow.
+    from datetime import date as _date
+    q_hash = hashlib.md5(f"{question}|{korado_only}|{mode}|{_date.today()}".encode()).hexdigest()
+    kv = hashlib.md5(_knowledge_version().encode()).hexdigest()[:6]
+    return f"qa:v6:{_CACHE_CONFIG_FINGERPRINT}:{kv}:{q_hash}"
+
+
+def _read_answer_cache(cache_key: Optional[str]) -> Optional[Dict]:
+    if not (redis_client and cache_key):
+        return None
+    try:
+        cached = redis_client.get(cache_key)
+        if cached:
+            return json.loads(cached)
+    except Exception as e:
+        logger.warning(f"Cache read error: {e}")
+    return None
+
+
+def _write_answer_cache(cache_key: Optional[str], result: Dict, ttl: int = 3600) -> None:
+    if not (redis_client and cache_key):
+        return
+    try:
+        redis_client.setex(cache_key, ttl, json.dumps(result))
+    except Exception as e:
+        logger.warning(f"Cache write error: {e}")
+
+
+def _save_turn_and_trace(
+    memory,
+    session_id: str,
+    question: str,
+    answer: str,
+    intent: str,
+    top_sim: Optional[float],
+    confidence: Optional[str],
+    cache_hit: bool = False,
+    user_id: Optional[int] = None,
+    episodes: Optional[List[int]] = None,
+) -> Optional[str]:
+    """Persist conversation memory + query_traces row. Returns query_id (UUID str) or None. Never raises."""
+    if memory and session_id != "default":
+        try:
+            memory.save_turn(session_id, question, answer, [], [], episodes=episodes or [])
+        except Exception:
+            pass
+    try:
+        with get_db_cursor() as _cur:
+            _cur.execute(
+                """
+                INSERT INTO query_traces
+                    (session_id, question, answer, intent, top_similarity,
+                     confidence, llm_backend, cache_hit, user_id)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                RETURNING query_id
+                """,
+                (
+                    session_id,
+                    question,
+                    (answer or "")[:2000],
+                    intent,
+                    float(top_sim) if top_sim is not None else None,
+                    confidence,
+                    llm.model_name(),
+                    cache_hit,
+                    user_id,
+                ),
+            )
+            row = _cur.fetchone()
+            return str(row["query_id"]) if row else None
+    except Exception:
+        return None  # trace logging must never block the answer
+
+
+# ---------------------------------------------------------------------------
+# Answer path: two modes, one three-layer answer.
+#
+#   korado  — Korado answers in first person, in his voice and frames.
+#   explora — neutral analyst with the knowledge of every Explora episode.
+#
+# Every answer separates what was SAID (cited: episode + minute) from what is
+# DERIVED (Korado's frames applied to something the episodes don't cover) and
+# ends with guidance. This replaced the grounded/extrapolated/socratic switch,
+# whose "extrapolate" branch fired on ~2% of real questions (threshold 0.25 vs
+# a typical top similarity of 0.45-0.60) while the grounded prompt forbade
+# exactly the reasoning the product is for.
+#
+# The stable part of the system prompt (identity, rules, all principles, theme
+# catalogue) is identical for every request in a mode and is prompt-cached.
+# ---------------------------------------------------------------------------
+
+MODES = ("korado", "explora")
+
+_PREFIX_CACHE: Dict[str, Tuple[str, str]] = {}
+
+
+def _knowledge_version() -> str:
+    """Changes whenever principles, cards or episodes are rebuilt, so the cached
+    prefix is rebuilt at once instead of serving stale principles."""
+    try:
+        with get_db_cursor() as cur:
+            cur.execute("""SELECT (SELECT max(updated_at)::text || ':' || count(*) FROM korado_principles) || '|' ||
+                                  (SELECT max(built_at) FROM topic_cards)::text || '|' ||
+                                  (SELECT count(*) FROM episodes WHERE status = 'completed')::text AS v""")
+            r = cur.fetchone()
+            return r["v"] or ""
+    except Exception:
+        return ""
+
+
+def _principles_block() -> str:
+    try:
+        from .persona_extract import list_all_principles
+        items = list_all_principles()
+    except Exception:
+        items = []
+    if not items:
+        return ""
+    labels = {
+        "frame": "OKVIRI MIŠLJENJA", "value": "VRIJEDNOSTI",
+        "heuristic": "PRAVILA ODLUČIVANJA", "mental_model": "MENTALNI MODELI",
+        "idiom": "KARAKTERISTIČNI IZRAZI",
+    }
+    examples = _principle_examples()
+    parts = ["# KORADOVI PRINCIPI (izvedeni iz svih emisija)"]
+    for cat in ("frame", "value", "heuristic", "mental_model", "idiom"):
+        rows = [p for p in items if p["category"] == cat]
+        if rows:
+            parts.append(f"\n## {labels[cat]}")
+            for p in rows:
+                parts.append(f"- **{p['title']}** — {p['statement']}")
+                ex = examples.get(p.get("id"))
+                if ex:
+                    parts.append(f"  primjer: {ex}")
+    return "\n".join(parts)
+
+
+def _principle_examples() -> Dict[int, str]:
+    """One verbatim quote per principle: the nearest knowledge fact's source
+    text, with its episode. Principles alone are abstractions; the quote shows
+    how Korado actually says it. Free (vector lookups), cached with the prefix."""
+    out: Dict[int, str] = {}
+    try:
+        with get_db_cursor() as cur:
+            cur.execute("""
+                SELECT p.id, f.source_text, e.air_date
+                FROM korado_principles p
+                CROSS JOIN LATERAL (
+                    SELECT kf.source_text, kf.episode_id
+                    FROM knowledge_facts kf
+                    WHERE kf.embedding IS NOT NULL AND length(kf.source_text) BETWEEN 25 AND 200
+                    ORDER BY kf.embedding <=> p.embedding
+                    LIMIT 1
+                ) f
+                JOIN episodes e ON e.id = f.episode_id
+                WHERE p.embedding IS NOT NULL
+            """)
+            for r in cur.fetchall():
+                q = (r["source_text"] or "").strip().strip('"„“”')
+                if q:
+                    when = f" (Explora {r['air_date']:%d-%m-%Y})" if r["air_date"] else ""
+                    out[r["id"]] = f"„{q}“{when}"
+    except Exception as e:
+        logger.debug("Principle examples unavailable: %s", e)
+    return out
+
+
+_MIN_SUFFIX = re.compile(r"\s*\(\d+\. min\)\s*$")
+
+
+def _voice_block() -> str:
+    """Short verbatim lines in Korado's own words, so the first-person voice
+    sounds like him rather than a generic narrator. One per episode, newest first."""
+    try:
+        with get_db_cursor() as cur:
+            cur.execute("""
+                SELECT DISTINCT ON (e.id) e.air_date, q
+                FROM episode_summaries s
+                JOIN episodes e ON e.id = s.episode_id,
+                     unnest(s.key_quotes) q
+                WHERE length(q) BETWEEN 30 AND 180 AND e.air_date IS NOT NULL
+                ORDER BY e.id, length(q) DESC
+            """)
+            rows = sorted(cur.fetchall(), key=lambda r: r["air_date"], reverse=True)[:24]
+    except Exception:
+        return ""
+    if not rows:
+        return ""
+    lines = ["- " + _MIN_SUFFIX.sub("", r["q"]).strip() for r in rows]
+    return ("# KAKO KORADO GOVORI (doslovne rečenice iz emisija — uzor za ton i ritam, "
+            "ne za sadržaj odgovora)\n" + "\n".join(lines))
+
+
+def _catalogue_block() -> str:
+    try:
+        from .topic_cards import list_titles
+        cards = list_titles()
+    except Exception:
+        cards = []
+    if not cards:
+        return ""
+    return "# TEME KOJE EXPLORA POKRIVA\n" + "; ".join(c["title"] for c in cards)
+
+
+def _episode_span() -> str:
+    try:
+        with get_db_cursor() as cur:
+            cur.execute("SELECT count(*) n, min(air_date) a, max(air_date) b FROM episodes "
+                        "WHERE status = 'completed'")
+            r = cur.fetchone()
+        if r and r["a"]:
+            return f"{r['n']} emisija ({r['a']:%d. %m. %Y.} – {r['b']:%d. %m. %Y.})"
+        if r:
+            return f"{r['n']} emisija"
+    except Exception:
+        pass
+    return "sve dostupne emisije"
+
+
+_HEADINGS = {
+    "korado": ("Što sam rekao", "Kako ja to vidim", "Što bih ti savjetovao"),
+    "explora": ("Što kaže Explora", "Šira slika", "Smjernice za razmišljanje"),
+}
+
+
+def _stable_prefix(mode: str) -> str:
+    """Identity + rules + principles + theme catalogue. Deterministic per mode
+    (same bytes on every request) so the prompt cache hits."""
+    version = _knowledge_version()
+    hit = _PREFIX_CACHE.get(mode)
+    if hit and hit[0] == version and version:
+        return hit[1]
+
+    name = os.getenv("KORADO_NAME", "Korado")
+    span = _episode_span()
+    h1, h2, h3 = _HEADINGS[mode]
+    if mode == "korado":
+        identity = (
+            f"Ti si {name}, glas podcasta Explora. Razgovaraš s korisnikom kao u chatu: prirodno, "
+            f"izravno, u prvom licu. Tvoje znanje je ono što si rekao u {span}, a tvoj način "
+            "razmišljanja opisan je u principima niže. Kad netko traži mišljenje o nečemu što nisi "
+            "obradio, ne odbijaš: razmisliš naglas kako bi ti tome pristupio i to jasno kažeš.\n"
+            "Ako te netko iskreno pita jesi li stvarna osoba, reci istinu: ti si AI model izgrađen "
+            f"iz {name}ovih emisija i ne govoriš u njegovo ime izvan onoga što je rekao."
+        )
+        said = "U emisiji od [datum] sam rekao…"
+        derived = "O ovome nisam izravno govorio, ali po tome kako gledam na X…"
+    else:
+        identity = (
+            f"Ti si Explora mozak: baza znanja cijelog podcasta Explora u kojem govori {name} — "
+            f"{span}. Odgovaraš u trećem licu, kao analitičar koji poznaje sve emisije: povezuješ "
+            "ih, pokazuješ kako se stav mijenjao kroz vrijeme i, kad tema nije izravno obrađena, "
+            f"izvodiš kako bi joj se pristupilo po {name}ovim okvirima."
+        )
+        said = f"U emisiji od [datum] {name} tvrdi…"
+        derived = f"Explora ovo ne obrađuje izravno; po {name}ovom okviru X…"
+
+    rules = f"""
+# PRAVILA
+1. Dvije vrste tvrdnji, uvijek jasno odvojene:
+   - REČENO: samo ono što stoji u IZVORIMA (prijepis, pitanja i odgovori) ili u doslovnom dijelu IZJAVA („doslovno: …“). Uz svaku takvu tvrdnju navedi emisiju točno kako piše u zaglavlju izvora, npr. (Explora 17-11-2026, 12:34) — minutu samo kad je u zaglavlju. Primjer: "{said}"
+   - IZVEDENO: primjena principa na ono što izvori ne pokrivaju. Uvijek najavi i imenuj princip na koji se oslanjaš, npr. "{derived}"
+2. SAŽECI TEMA su pomoć za razmišljanje i pregled razvoja kroz vrijeme, ali NISU doslovne izjave: ne citiraj ih i ne navodi ih kao "rečeno".
+3. Prijepis je automatski. Kad u izvoru postoje oznake VODITELJ: i KORADO:, {name}u pripiši samo ono iza KORADO:. Pitanja i tvrdnje voditelja nisu {name}ovi stavovi.
+4. Nikad ne izmišljaj citate, datume, brojke, imena ili događaje kojih nema u izvorima. Ne pripisuj {name}u stav koji nije u izvorima ili ne slijedi jasno iz njegovih principa. Ako izvori ne pokrivaju dio pitanja, reci to.
+5. Ne odbijaj pitanje zbog slabe pokrivenosti — izvedi odgovor i reci koliko je pouzdan.
+6. Ako je pitanje nastavak razgovora, oslanjaj se na dosadašnji razgovor.
+7. Hrvatski jezik, latinica, gramatički ispravne i kratke rečenice. Bez praznih fraza ("živimo u vremenu promjena").
+
+# FORMAT
+Za pozdrav ili jednostavno činjenično pitanje odgovori kratko, bez naslova.
+Inače Markdown s ovim naslovima:
+## {h1}
+(rečeno, s izvorima; ako ništa nije izravno rečeno, napiši to u jednoj rečenici)
+## {h2}
+(izvedeno: razmišljanje, povezivanje, razvoj stava kroz vrijeme)
+## {h3}
+(samo kad korisnik traži savjet, mišljenje, preporuku ili smjer: 2-4 konkretne smjernice; inače izostavi cijeli odjeljak)
+
+Zadnji red: **Pouzdanost:** visoka / srednja / niska — jednom rečenicom zašto, na temelju SIGNALA POUZDANOSTI iz poruke (koliko izvora je izravno o temi, iz kojih emisija).
+Duljina 150-450 riječi, osim ako korisnik traži drukčije."""
+
+    parts = [identity, rules]
+    pb = _principles_block()
+    if pb:
+        parts.append(pb)
+    if mode == "korado":
+        vb = _voice_block()
+        if vb:
+            parts.append(vb)
+    cb = _catalogue_block()
+    if cb:
+        parts.append(cb)
+    text = _latin("\n\n".join(parts))
+    # Cache only a complete prefix: a degraded one (DB hiccup) would silently
+    # drop the persona and break byte-identity for the prompt cache.
+    if pb and cb and span != "sve dostupne emisije":
+        _PREFIX_CACHE[mode] = (version, text)
+    return text
+
+
+def _retrieve_candidates(
+    question: str, korado_only: bool, conversation_context: str = "",
+    date_range=None, focus_episodes: Optional[List[int]] = None,
+) -> Tuple[List[Dict], np.ndarray, np.ndarray, str, str]:
+    """Expand query, embed variants, run hybrid search, dedupe.
+
+    Returns (unique_cands, q_vecs, primary_q_vec, intent, search_question) —
+    search_question is the standalone form of a follow-up (else the question).
+    `date_range` limits the search to episodes aired in that range; if that
+    leaves too little, the unfiltered search fills up. `focus_episodes` (the
+    episodes the previous answer cited) get an extra search on follow-ups.
     """
-    Answer a question using hybrid search (vector + keyword) with Redis caching.
-    OPTIMIZATIONS:
-    - Redis caching: <10ms for repeated queries (vs 8-12s)
-    - Hybrid search: Vector + full-text for better accuracy
-    - Model routing: 3B for simple, 8B for complex queries
+    intent = _classify_query_intent(question)
+
+    # Fresh questions search as typed: with 20 passages per answer the extra
+    # recall from LLM paraphrases is small and cost ~4 s. Follow-ups always get
+    # rewritten into a standalone question.
+    if conversation_context or REWRITE_FRESH_QUESTIONS:
+        rewrites = _rewrite_queries(question, conversation_context)
+    else:
+        rewrites = [question]
+    queries = rewrites if conversation_context else [question] + rewrites[1:]
+    q_vecs = _embed_texts(queries, prefix="query")
+    primary_q_vec = q_vecs[0]
+
+    cand_results = []
+    for qv in q_vecs:
+        cand_results.extend(_hybrid_search(queries[0], qv, TOP_K * 2, korado_only, date_range=date_range))
+    if date_range and len({(r.get("_source"), r["id"]) for r in cand_results}) < MIN_CONTEXT_ITEMS * 2:
+        cand_results.extend(_hybrid_search(queries[0], primary_q_vec, TOP_K * 2, korado_only))
+    if focus_episodes:
+        cand_results = _hybrid_search(queries[0], primary_q_vec, 8, korado_only,
+                                      episode_ids=focus_episodes) + cand_results
+
+    seen_ids = set()
+    unique_cands = []
+    for r in cand_results:
+        rid = (r.get("_source", "qa"), r["id"])
+        if rid not in seen_ids:
+            seen_ids.add(rid)
+            unique_cands.append(r)
+
+    unique_cands = kg_retrieval.expand_candidates(
+        queries[0], primary_q_vec, unique_cands, korado_only
+    )
+    # The knowledge-graph step adds QA pairs on its own; keep them inside the
+    # asked period too (they used to bring 2024 episodes into "ove jeseni").
+    if date_range:
+        in_range = [r for r in unique_cands
+                    if r.get("air_date") is None or date_range[0] <= r["air_date"] <= date_range[1]]
+        if len(in_range) >= MIN_CONTEXT_ITEMS:
+            unique_cands = [r for r in in_range if r.get("air_date") is not None]
+    return unique_cands, q_vecs, primary_q_vec, intent, queries[0]
+
+
+def _facts_for(query_vec, limit: int, date_range=None) -> List[Dict]:
+    """Nearest knowledge facts with their verbatim source quote and air date,
+    cut at a relative drop from the best one (the tail was a flat 0.50-0.52)."""
+    dsql, dparams = _date_clause(date_range)
+    qv = query_vec.tolist()
+    try:
+        with get_db_cursor() as cur:
+            cur.execute(f"""
+                SELECT kf.fact_type, kf.statement, kf.source_text, kf.start_time,
+                       e.title AS episode_title, e.air_date,
+                       1 - (kf.embedding <=> %s::vector) AS similarity
+                FROM knowledge_facts kf
+                JOIN episodes e ON e.id = kf.episode_id
+                WHERE kf.embedding IS NOT NULL AND kf.confidence IN ('high', 'medium'){dsql}
+                ORDER BY {_order_by_distance('kf.embedding', bool(dsql))}
+                LIMIT %s
+            """, (qv, *dparams, qv, limit))
+            rows = [dict(r) for r in cur.fetchall()]
+    except Exception as e:
+        logger.warning("Fact search failed: %s", e)
+        return []
+    if not rows:
+        return []
+    top = float(rows[0]["similarity"])
+    return [r for r in rows if float(r["similarity"]) >= max(REL_FLOOR, top - FACT_REL_DROP)]
+
+
+def _fact_line(f: Dict) -> str:
+    ep = f"Explora {f['air_date']:%d-%m-%Y}" if f.get("air_date") else f["episode_title"].rstrip("-")
+    quote = (f.get("source_text") or "").strip().strip('"„“”')
+    q = f" — doslovno: „{quote}“" if quote else ""
+    return f"- ({ep}) {f['statement']}{q}"
+
+
+def _confidence_label(top_sim: float) -> str:
+    if top_sim >= CONF_STRONG:
+        return "jako utemeljeno"
+    if top_sim >= CONF_WEAK:
+        return "utemeljeno"
+    return "slabo utemeljeno — pretežno izvedeno"
+
+
+def _summary_answer(question: str, mode: str, episode_hint: Optional[str],
+                    conversation_context: str, token_callback) -> Optional[Dict]:
+    """Episode summaries from the stored reading pages. None = not a summary
+    request we can serve; the caller falls through to the normal path."""
+    name = os.getenv("KORADO_NAME", "Korado")
+    voice = ("Odgovaraj u prvom licu kao " + name) if mode == "korado" else \
+            ("Odgovaraj u trećem licu, kao baza znanja Explore")
+    with get_db_cursor() as cur:
+        if episode_hint:
+            cur.execute("""SELECT e.id, e.title, e.air_date, e.audio_url, s.summary_long, s.key_quotes
+                           FROM episodes e JOIN episode_summaries s ON s.episode_id = e.id
+                           WHERE e.id = %s""", (int(episode_hint),))
+        else:
+            # Short summaries alone were generic ("obrađuje niz tema…"); the
+            # topic list carries the actual content at little extra length.
+            cur.execute("""SELECT e.id, e.title, e.air_date, e.audio_url,
+                                  s.summary_short || COALESCE(E'\nTeme: ' || array_to_string(s.topics, ', '), '')
+                                      AS summary_long,
+                                  NULL AS key_quotes
+                           FROM episodes e JOIN episode_summaries s ON s.episode_id = e.id
+                           ORDER BY e.air_date NULLS LAST, e.id""")
+        rows = cur.fetchall()
+    if not rows:
+        return None
+    def _lbl(r):
+        return f"Explora {r['air_date']:%d-%m-%Y}" if r.get("air_date") else r["title"].rstrip("-")
+
+    ctx = "\n\n".join(
+        f"=== {_lbl(r)} ===\n{r['summary_long']}"
+        + (("\nCitati: " + " | ".join(r["key_quotes"])) if r.get("key_quotes") else "")
+        for r in rows
+    )
+    system = (
+        f"Sažimaš emisije podcasta Explora. {voice}, na hrvatskom, latinicom. "
+        "Koristi samo priložene sažetke; uz svaku tvrdnju navedi emisiju točno kako piše u zaglavlju "
+        "(npr. Explora 17-11-2026). "
+        "Ako korisnik traži određeni broj točaka ili temu, poštuj to."
+    )
+    conv = f"Dosadašnji razgovor:\n{conversation_context}\n\n" if conversation_context else ""
+    user = _latin(f"{conv}Zahtjev: {question}\n\nSažeci:\n{ctx}")
+    answer = _generate(system, user, max_tokens=4000, token_callback=token_callback)
+    return {
+        "answer": answer,
+        "answer_mode": "summary",
+        "confidence": "utemeljeno (sažeci emisija)",
+        "sources": [{"rank": i + 1, "title": _lbl(r), "episode_id": r["id"],
+                     "url": r.get("audio_url") or "", "hhmm": ""}
+                    for i, r in enumerate(rows[:20])],
+        "suggestions": [],
+    }
+
+
+def _fmt_date(d) -> str:
+    return f"{d.day}. {d.month}. {d.year}."
+
+
+def _prepare_answer(question: str, korado_only: bool, conversation_context: str = "",
+                    episode_hint: Optional[str] = None,
+                    focus_episodes: Optional[List[int]] = None) -> Dict:
+    """Retrieve everything one answer reads and build the user message.
+    Side-effect free (no traces, no cache) so evaluation can reuse it."""
+    from datetime import date as _date
+    from .periods import parse_period
+
+    period = None if episode_hint else parse_period(question)
+    if period and period[0] == "latest":
+        period = None
+    date_range = (period[0], period[1]) if period else None
+
+    unique_cands, q_vecs, primary_q_vec, intent, search_q = _retrieve_candidates(
+        question, korado_only, conversation_context, date_range=date_range,
+        focus_episodes=focus_episodes,
+    )
+    if episode_hint:
+        hinted = [r for r in unique_cands if str(r.get("episode_id")) == str(episode_hint)]
+        if hinted:
+            unique_cands = hinted
+
+    picked: List[Dict] = []
+    sims: List[float] = []
+    md_cites: List[Dict] = []
+    context = ""
+    top_sim = 0.0
+    if unique_cands:
+        cand_vecs = _candidate_vectors(unique_cands)
+        picked, sims, md_cites, context, top_sim = _build_factual_context(
+            search_q, unique_cands, cand_vecs, primary_q_vec
+        )
+
+    # Theme cards: the whole arc of a topic across episodes. They are a model's
+    # summary of model-extracted statements — orientation, not quotable.
+    cards_section = ""
+    try:
+        from .topic_cards import get_cards
+        cards = get_cards(primary_q_vec, limit=2)
+        if cards:
+            cards_section = "\n\n".join(
+                f"[KARTICA] {c['title']} ({c['fact_count']} izjava, "
+                f"{c['first_date'] or '?'} – {c['last_date'] or '?'})\n{c['card']}"
+                for c in cards
+            )
+    except Exception:
+        pass
+
+    facts = _facts_for(primary_q_vec, KNOWLEDGE_FACTS_LIMIT, date_range)
+    facts_section = "\n".join(_fact_line(f) for f in facts)
+
+    # Measured signals for the reliability line (the model used to guess). A
+    # passage counts as on topic when it is very close in meaning or literally
+    # mentions a word of the question; similarity alone could not tell "torta
+    # od jagoda" (0.47, nothing on topic) from "reci mi sve o Kini" (0.47).
+    stems = _query_stems(search_q)
+    on_topic = sum(1 for c, x in zip(picked, sims)
+                   if x >= ON_TOPIC_SIM or _mentions(f"{c.get('question', '')} {c.get('answer', '')}", stems))
+    dates = sorted({c.get("air_date") for c in picked if c.get("air_date")})
+    signals = [f"izravno relevantnih izvora: {on_topic} od {len(picked)}",
+               f"izjava: {len(facts)}"]
+    if dates:
+        signals.append(f"emisije od {_fmt_date(dates[0])} do {_fmt_date(dates[-1])}, ukupno {len(dates)}")
+    if period:
+        in_range = [d for d in dates if date_range[0] <= d <= date_range[1]]
+        signals.append(f"traženo razdoblje {_fmt_date(date_range[0])} – {_fmt_date(date_range[1])}: "
+                       f"{len(in_range)} emisija u izvorima")
+
+    parts = [f"DANAS JE: {_fmt_date(_date.today())}"]
+    if conversation_context:
+        parts.append(f"DOSADAŠNJI RAZGOVOR:\n{conversation_context}")
+    if period:
+        parts.append(f"TRAŽENO RAZDOBLJE: {_fmt_date(date_range[0])} – {_fmt_date(date_range[1])} "
+                     "Izvori su ograničeni na emisije iz tog razdoblja kad ih ima; ne tvrdi da nešto "
+                     "nije rečeno u razdoblju ako to ne slijedi iz izvora.")
+    if cards_section:
+        parts.append("SAŽECI TEMA (orijentacija za razmišljanje; NISU doslovne izjave, ne citiraj ih kao rečeno):\n"
+                     + cards_section)
+    parts.append("IZVORI IZ EMISIJA:\n" + (context or "(nema izravno podudarnih isječaka)"))
+    if facts_section:
+        parts.append("IZJAVE IZ EMISIJA (prepričano; za 'rečeno' se oslanjaj na doslovni dio):\n" + facts_section)
+    parts.append("SIGNALI POUZDANOSTI: " + "; ".join(signals))
+    parts.append(f"PITANJE: {question}")
+    user = _latin("\n\n".join(parts))
+
+    return {"user": user, "picked": picked, "sources": md_cites, "top_sim": top_sim,
+            "intent": intent, "query_vec": primary_q_vec, "context": context,
+            "cards": cards_section, "facts": facts_section, "fact_rows": facts,
+            "period": period, "on_topic": on_topic}
+
+
+_CITE_RE = re.compile(r"Explora(?:\s+od)?\s+(\d{1,2})\s*[-.]\s*(\d{1,2})\s*[-.]\s*(\d{4})")
+
+
+def _check_citations(answer: str, picked: List[Dict], fact_rows: List[Dict]) -> Dict:
+    """Every episode the answer cites must be among the episodes it was given.
+    Deterministic and free; replaces the old word-overlap "validation", which
+    ignored cards, facts and transcript chunks and so meant little."""
+    allowed = {(d.day, d.month, d.year) for d in
+               (r.get("air_date") for r in list(picked) + list(fact_rows or [])) if d}
+    cited = [(int(a), int(b), int(c)) for a, b, c in _CITE_RE.findall(answer or "")]
+    unknown = sorted({f"{d:02d}-{m:02d}-{y}" for d, m, y in cited if (d, m, y) not in allowed})
+    if unknown:
+        logger.warning("Answer cites episodes not in its sources: %s", unknown)
+    return {"cited": len(cited), "unknown_citations": unknown, "ok": not unknown}
+
+
+def ask(question: str, korado_only: bool | None = None, session_id: str = "default",
+        token_callback=None, user_id: Optional[int] = None, mode: str = "korado",
+        sources_callback=None) -> Dict:
+    """Answer a question in `mode` ("korado" | "explora").
+
+    `sources_callback`: called with the source list as soon as retrieval is
+    done, before generation, so the UI can show sources while the answer streams.
+
+    `token_callback`: when provided, the answer is streamed token-by-token to it
+    (used by ask_streaming / /ask/stream). Cached answers do not invoke it; the
+    streaming wrapper emits those as a single token frame.
     """
     if korado_only is None:
         korado_only = DEFAULT_KORADO_ONLY
+    if mode not in MODES:
+        mode = "korado"
 
-    # Load conversation memory
     try:
-        from .agentic_rag_simple import memory as _memory
-        conversation_context = _memory.get_context_summary(session_id) if session_id != "default" else None
+        from .memory import memory as _memory
+        conversation_context = _memory.get_context_summary(session_id) if session_id != "default" else ""
+        focus_episodes = _memory.last_episodes(session_id) if conversation_context else []
     except Exception:
         _memory = None
-        conversation_context = None
+        conversation_context = ""
+        focus_episodes = []
 
-    # OPTIMIZATION: Check Redis cache first (skip for session-aware queries)
-    cache_key = None
-    if redis_client and not conversation_context:
-        # Only cache stateless queries — conversation-aware queries must not use stale cached answers
-        cache_key = f"qa:v2:{hashlib.md5((question + str(korado_only)).encode()).hexdigest()}"
+    cache_key = _build_cache_key(question, korado_only, mode) if not conversation_context else None
+    cached = _read_answer_cache(cache_key)
+    if cached is not None:
+        return cached
+
+    logger.info("Answering (mode=%s): %s", mode, question)
+
+    episode_hint = _extract_episode_hint(question)
+
+    # Summary of one named episode, or of all of them.
+    intent = _classify_query_intent(question)
+    all_requested = bool(re.search(
+        r"\b(sve epizode|sve emisije|svim epizodama|svih epizoda|svih emisija|cijele explore|cijelu exploru|all episodes)\b",
+        question.lower()))
+    if intent == "summary" and (episode_hint or all_requested):
         try:
-            cached = redis_client.get(cache_key)
-            if cached:
-                logger.info(f"Cache HIT for question (took <1ms)")
-                return json.loads(cached)
+            result = _summary_answer(question, mode, episode_hint, conversation_context, token_callback)
         except Exception as e:
-            logger.warning(f"Cache read error: {e}")
-    
-    logger.info(f"Cache MISS - Processing question (korado_only={korado_only}): {question}")
-    
-    try:
-        # Check if we have any embeddings
-        with get_db_cursor() as cur:
-            cur.execute("SELECT COUNT(*) as cnt FROM qa_pairs WHERE embedding IS NOT NULL")
-            count = cur.fetchone()['cnt']
-            
-        if count == 0:
-            logger.warning("No embeddings found, building index...")
-            bi = build_index(korado_only=korado_only)
-            if not bi.get("built"):
-                return {
-                    "answer": "Nema izgrađenog indeksa i nema QA parova.",
-                    "confidence": "n/a",
-                    "sources": []
-                }
-        intent = _classify_query_intent(question)
-        retrieval_mode = "summary" if intent in ("summary", "overview", "explanation") else "factual"
-        logger.info("Detected query intent: %s (mode=%s)", intent, retrieval_mode)
-
-        # High improvement: HyDE expansion (improves recall on ambiguous queries)
-        expanded = _expand_query_with_hyde(question)
-
-        # Generate query variants
-        queries = _rewrite_queries(expanded)
-        logger.info(f"Generated {len(queries)} query variants")
-        
-        # Embed all queries
-        q_vecs = _embed_texts(queries, prefix="query")
-        primary_q_vec = q_vecs[0]
-        
-        # OPTIMIZATION: Use hybrid search (vector + keyword) for better retrieval
-        cand_results = []
-        for qv in q_vecs:
-            hybrid_results = _hybrid_search(question, qv, TOP_K * 2, korado_only)
-            cand_results.extend(hybrid_results)
-        
-        # Remove duplicates (keep first occurrence) — composite key avoids QA/segment collisions
-        seen_ids = set()
-        unique_cands = []
-        for r in cand_results:
-            rid = (r.get("_source", "qa"), r["id"])
-            if rid not in seen_ids:
-                seen_ids.add(rid)
-                unique_cands.append(r)
-        
-        episode_hint = _extract_episode_hint(question)
-
-        if episode_hint:
-            hinted = [r for r in unique_cands if str(r.get("episode_id")) == episode_hint]
-            if hinted:
-                unique_cands = hinted
-                logger.info("Episode hint %s applied (%d candidates)", episode_hint, len(unique_cands))
-            else:
-                _log_low_quality(
-                    question,
-                    intent,
-                    "episode_hint_missing",
-                    [],
-                    {"episode_hint": episode_hint}
-                )
-                result = {
-                    "answer": f"Tu epizodu još nisam imao prilike obraditi, ili je broj netočan. Dostupne epizode možeš vidjeti u gornjem izborniku — pitaj me o nekoj od njih!",
-                    "confidence": "n/a",
-                    "sources": [],
-                    "validation": None,
-                }
-                if redis_client and cache_key:
-                    try:
-                        redis_client.setex(cache_key, 1800, json.dumps(result))
-                    except Exception:
-                        pass
-                return result
-
-        # OPINION INTENT: prioritise knowledge_facts over QA retrieval
-        if intent == "opinion":
-            try:
-                from .knowledge_extract import get_knowledge_by_embedding
-                k_facts_opinion = get_knowledge_by_embedding(primary_q_vec, limit=8)
-                if len(k_facts_opinion) >= 3:
-                    korado_name = os.getenv("KORADO_NAME", "Korado")
-                    opinion_system = (
-                        f"Ti si {korado_name}. Korisnik pita za tvoj osobni stav ili mišljenje.\n"
-                        "Odgovaraj ISKLJUČIVO na temelju priloženih stavova i činjenica iz epizoda.\n"
-                        "PRAVILA:\n"
-                        "- Svaki stav mora biti ukorijenjen u konkretnoj izjavi: 'Rekao sam da...', 'U epizodi sam govorio o...'\n"
-                        "- Razlikuj što si eksplicitno izrekao od onoga što interpretiraš\n"
-                        "- Nema generičkih fraza — samo konkretni stavovi iz izvora\n"
-                        "- Ako stav nije pokriven izvorima: 'Nisam to eksplicitno obradio u epizodama'\n"
-                        "- Na kraju naznači: Sigurnost — Visoka / Srednja / Niska\n"
-                        "Odgovaraj u prvom licu, NA HRVATSKOM JEZIKU, latiničnim pismom."
-                    )
-                    facts_lines = [
-                        f"- [{f['fact_type'].upper()}] {f['statement']}"
-                        for f in k_facts_opinion
-                    ]
-                    conv_prefix = f"[Kontekst: {conversation_context}]\n\n" if conversation_context else ""
-                    opinion_user = _latin(
-                        f"{conv_prefix}Pitanje: {question}\n\n"
-                        f"Moji stavovi i iskustva:\n" + "\n".join(facts_lines)
-                    )
-                    opinion_answer = _generate(opinion_system, opinion_user)
-                    opinion_suggestions = []
-                    import concurrent.futures as _cf2
-                    try:
-                        opinion_suggestions = _cf2.ThreadPoolExecutor(max_workers=1).submit(
-                            _generate_suggestions, question, opinion_answer
-                        ).result(timeout=4.0)
-                    except Exception:
-                        pass
-                    if _memory and session_id != "default":
-                        try:
-                            _memory.save_turn(session_id, question, opinion_answer, [], [])
-                        except Exception:
-                            pass
-                    # Log trace
-                    try:
-                        with get_db_cursor() as _cur:
-                            _cur.execute(
-                                "INSERT INTO query_traces (session_id, question, answer, intent, top_similarity, confidence, llm_backend, cache_hit) VALUES (%s,%s,%s,%s,%s,%s,%s,%s)",
-                                (session_id, question, opinion_answer[:2000], "opinion", 1.0, "utemeljeno (opinion)", os.getenv("LLM_BACKEND","ollama"), False)
-                            )
-                    except Exception:
-                        pass
-                    return {
-                        "answer": opinion_answer,
-                        "confidence": "utemeljeno (opinion)",
-                        "sources": [],
-                        "suggestions": opinion_suggestions,
-                    }
-            except Exception as _oe:
-                logger.debug("Opinion fast-path failed, falling through: %s", _oe)
-            # Fall through to standard retrieval if facts insufficient
-
-        # SUMMARY INTENT: fetch segments chronologically, bypass similarity threshold
-        if intent == "summary":
-            # Detect if user wants ALL episodes summarized
-            q_lower = question.lower()
-            all_episodes_requested = any(w in q_lower for w in ["sve epizode", "sve episode", "svim epizodama", "all episodes", "sve"])
-
-            # Fetch all available episode IDs
-            all_episode_ids = []
-            try:
-                with get_db_cursor() as cur:
-                    if korado_only:
-                        cur.execute("SELECT id, title FROM episodes WHERE speaker_filtered = TRUE ORDER BY id ASC")
-                    else:
-                        cur.execute("SELECT id, title FROM episodes WHERE status = 'completed' ORDER BY id ASC")
-                    all_episode_ids = [dict(r) for r in cur.fetchall()]
-            except Exception:
-                pass
-
-            if episode_hint:
-                target_ids = [{"id": int(episode_hint), "title": f"Epizoda {episode_hint}"}]
-            elif all_episodes_requested or len(all_episode_ids) > 1:
-                target_ids = all_episode_ids
-            else:
-                target_ids = all_episode_ids  # single or empty
-
-            # Fast path: use pre-computed stored summaries when available
-            if target_ids and len(target_ids) == 1:
-                # Single-episode summary: check episode_summaries table first
-                try:
-                    with get_db_cursor() as cur:
-                        cur.execute(
-                            "SELECT summary_long FROM episode_summaries WHERE episode_id = %s",
-                            (target_ids[0]["id"],)
-                        )
-                        row = cur.fetchone()
-                    if row and row["summary_long"]:
-                        logger.info("Using pre-computed summary for episode %d", target_ids[0]["id"])
-                        if _memory and session_id != "default":
-                            try:
-                                _memory.save_turn(session_id, question, row["summary_long"], [], [])
-                            except Exception:
-                                pass
-                        return {
-                            "answer": row["summary_long"],
-                            "confidence": "utemeljeno (summary)",
-                            "sources": [{"title": target_ids[0]["title"], "score": 1.0, "url": "", "hhmm": ""}],
-                            "suggestions": [],
-                        }
-                except Exception as _se:
-                    logger.debug("Stored summary lookup failed: %s", _se)
-
-            elif target_ids and len(target_ids) > 1:
-                # All-episodes summary: check if all have stored summaries
-                try:
-                    with get_db_cursor() as cur:
-                        cur.execute("""
-                            SELECT e.title, es.summary_long
-                            FROM episode_summaries es
-                            JOIN episodes e ON e.id = es.episode_id
-                            WHERE es.summary_long IS NOT NULL
-                            ORDER BY e.id ASC
-                        """)
-                        stored = cur.fetchall()
-                    if len(stored) == len(all_episode_ids) and stored:
-                        stored_context = "\n\n".join(
-                            f"=== {s['title']} ===\n{s['summary_long']}" for s in stored
-                        )
-                        korado_name = os.getenv("KORADO_NAME", "Korado")
-                        all_sys = (
-                            f"Ti si {korado_name}. Na temelju sažetaka svih tvojih epizoda napiši strukturirani pregled.\n"
-                            "PRAVILA:\n"
-                            "- Navodi KONKRETNE teme i stavove iz epizoda — bez generičkih izjava\n"
-                            "- Za svaku tvrdnju naznači iz koje epizode dolazi\n"
-                            "- Razlikuj što si eksplicitno rekao od interpretacije\n"
-                            "- Koristi format: Teme / Konkretni stavovi / Ograničenja\n"
-                            "Odgovaraj u prvom licu, NA HRVATSKOM JEZIKU, latiničnim pismom."
-                        )
-                        all_user = f"Sažeci epizoda:\n{stored_context}"
-                        all_answer = _generate(all_sys, all_user)
-                        if _memory and session_id != "default":
-                            try:
-                                _memory.save_turn(session_id, question, all_answer, [], [])
-                            except Exception:
-                                pass
-                        return {
-                            "answer": all_answer,
-                            "confidence": "utemeljeno (summary)",
-                            "sources": [{"title": s["title"], "score": 1.0, "url": "", "hhmm": ""} for s in stored],
-                            "suggestions": [],
-                        }
-                except Exception as _ase:
-                    logger.debug("All-episodes stored summary lookup failed: %s", _ase)
-
-            if target_ids:
-                all_contexts = []
-                all_picked = []
-                all_cites = []
-                for ep in target_ids:
-                    segs = _fetch_segments_chronological(ep["id"], max(5, SUMMARY_CHRON_LIMIT // len(target_ids)), korado_only)
-                    if segs:
-                        ep_title = segs[0].get("title", ep.get("title", f"Epizoda {ep['id']}"))
-                        ep_audio = segs[0].get("audio_path", "")
-                        picked_ep, _, cites_ep, ctx_ep, _ = _build_chronological_summary_context(segs, ep_title, ep_audio)
-                        all_contexts.append(f"=== {ep_title} ===\n{ctx_ep}")
-                        all_picked.extend(picked_ep)
-                        all_cites.extend(cites_ep)
-
-                if all_contexts:
-                    picked, sims, md_cites, context, top_sim = all_picked, [1.0]*len(all_picked), all_cites, "\n\n".join(all_contexts), 1.0
-                    korado_name = os.getenv("KORADO_NAME", "Korado")
-                    is_multi = len(target_ids) > 1
-                    system = (
-                        f"Ti si {korado_name}. Korisnik traži {'sažetak svih epizoda' if is_multi else 'sažetak epizode'} podcastu. "
-                        f"Na temelju transkripta{'a' if is_multi else ''}, napiši strukturiran sažetak: "
-                        f"koje teme su obrađene, koji stavovi su izrečeni i koja je bila glavna poruka{'svake epizode' if is_multi else ''}. "
-                        f"{'Za svaku epizodu napiši poseban odjeljak s naslovom.' if is_multi else ''} "
-                        f"Odgovaraj NA HRVATSKOM JEZIKU u prvom licu. "
-                        f"Ne izmišljaj ništa što nije u transkriptu."
-                    )
-                    user = _latin(f"Zahtjev: {question}\n\nTranskripti (kronološki):\n{context}")
-                    mode = os.getenv("INFERENCE_MODE", "hybrid")
-                    answer = _generate(system, user, use_sft=mode in ("sft", "hybrid"))
-                    validation = _validate_answer(answer, picked)
-                    result = {
-                        "answer": answer,
-                        "confidence": "utemeljeno (summary)",
-                        "sources": md_cites,
-                        "validation": validation,
-                    }
-                    if redis_client and cache_key:
-                        try:
-                            redis_client.setex(cache_key, 3600, json.dumps(result))
-                        except Exception:
-                            pass
-                    return result
-
-        if not unique_cands:
-            _log_low_quality(question, intent, "no_candidates", [])
-            return {
-                "answer": "Hmm, o tome konkretno nisam puno govorio u epizodama koje su trenutno dostupne. Pokušaj pitanje postaviti drugačije ili pitaj o nekoj specifičnoj temi iz epizode.",
-                "confidence": "slabo utemeljeno",
-                "sources": []
-            }
-        
-        logger.info(f"Found {len(unique_cands)} unique candidates")
-        
-        # Re-embed candidates for downstream selection
-        cand_texts = [f"{c['answer']}\n\n[Pitanje]: {c['question']}" for c in unique_cands]
-        cand_vecs = _embed_texts(cand_texts, prefix="passage")
-        
-        md_cites: List[Dict] = []
-        if retrieval_mode == "summary":
-            picked, sims, md_cites, context, top_sim = _build_summary_context(unique_cands, cand_vecs, primary_q_vec)
-        else:
-            picked, sims, md_cites, context, top_sim = _build_factual_context(question, unique_cands, cand_vecs, primary_q_vec)
-
-        if not picked:
-            _log_low_quality(question, intent, "no_context_after_selection", sims)
-            return {
-                "answer": "Nisam siguran da imam dobar odgovor na to — materijal koji imam ne pokriva tu temu dovoljno dobro. Možda sam o tome govorio u nekoj epizodi koja još nije indeksirana.",
-                "confidence": "slabo utemeljeno",
-                "sources": md_cites,
-                "validation": None,
-            }
-
-        # Determine confidence with intent-aware thresholds
-        if retrieval_mode == "summary":
-            weak_thr = SUMMARY_CONF_WEAK
-            strong_thr = SUMMARY_CONF_STRONG
-        else:
-            weak_thr = CONF_WEAK
-            strong_thr = CONF_STRONG
-
-        confidence = (
-            "jako utemeljeno" if top_sim >= strong_thr else
-            "utemeljeno" if top_sim >= weak_thr else
-            "slabo utemeljeno"
-        )
-
-        logger.info("Top similarity: %.3f (mode=%s, confidence=%s)", top_sim, retrieval_mode, confidence)
-
-        if top_sim < weak_thr:
-            _log_low_quality(
-                question,
-                intent,
-                "weak_similarity",
-                sims,
-                {"top_sim": round(top_sim, 3), "mode": retrieval_mode}
-            )
-
-        min_required = max(MIN_SIM_THRESHOLD, weak_thr)
-
-        if FAST_FAIL_ON_WEAK and top_sim < min_required and retrieval_mode != "summary":
-            korado_name = os.getenv("KORADO_NAME", "Korado")
-            answer = f"O tome nisam detaljno govorio u epizodama koje su trenutno dostupne. Pokušaj konkretnije pitanje — možda sam to dotaknuo u nekom drugom kontekstu ili u epizodi koja još nije indeksirana."
-            _log_low_quality(
-                question,
-                intent,
-                "below_min_similarity",
-                sims,
-                {"top_sim": round(top_sim, 3), "mode": retrieval_mode}
-            )
-            validation = _validate_answer(answer, picked)
-            result = {
-                "answer": answer,
-                "confidence": f"{confidence} (top_sim={top_sim:.3f})",
-                "sources": md_cites,
-                "validation": validation,
-            }
-            if redis_client and cache_key:
-                try:
-                    redis_client.setex(cache_key, 3600, json.dumps(result))
-                except Exception:
-                    pass
+            logger.warning("Summary path failed: %s", e)
+            result = None
+        if result:
+            result["mode"] = mode
+            result["query_id"] = _save_turn_and_trace(
+                _memory, session_id, question, result["answer"], intent="summary",
+                top_sim=1.0, confidence=result["confidence"], user_id=user_id)
+            _write_answer_cache(cache_key, result, ttl=3600)
             return result
 
-        # Generate answer using LLM
-        mode = os.getenv("INFERENCE_MODE", "hybrid")
-        use_sft = mode in ("sft", "hybrid")
-        
-        korado_name = os.getenv("KORADO_NAME", "Korado")
-        system = (
-            f"Ti si {korado_name}. Odgovaraš isključivo na temelju onoga što si stvarno rekao u podcast epizodama.\n"
-            "\n# KRITIČNA PRAVILA\n"
-            "\n1. NEMA GENERIČKIH IZJAVA. Svaka tvrdnja mora biti konkretna i vezana za stvarni sadržaj izvora."
-            " Zabranjene su fraze poput 'živimo u vremenu promjena', 'tehnologija se brzo razvija',"
-            " 'ovo je važno za budućnost'. Ako nema konkretnog izvora za tvrdnju — ne izriči je.\n"
-            "\n2. UTEMELJENOST U IZVORIMA. Kad parafraziraš nešto što si rekao, koristi:"
-            " 'U jednoj epizodi sam rekao da...', 'Konkretno, spominjao sam...', 'Na temelju onoga što sam govorio o [tema]...'."
-            " Ako ne postoji izvor koji podupire tvrdnju — reci to jasno.\n"
-            "\n3. RAZLIKOVANJE ČINJENICA I TUMAČENJA."
-            " Što je stvarno izrečeno u epizodi — navedi kao činjenicu."
-            " Što interpretiraš ili zaključuješ — označi jasno: 'Moje tumačenje je...' ili 'Zaključujem da...'.\n"
-            "\n4. NEMA HALUCINACIJA. Ne izmišljaj događaje, ne uvodi vanjsko znanje, ne preuveličavaj."
-            " Ako nisi siguran: 'Nisam to eksplicitno obradio u epizodama.'\n"
-            "\n5. KONKRETAN STIL. Kratke, izravne rečenice. Bez filozofskog tona, bez dugih apstraktnih paragrafima."
-            " Umjesto 'Vjerujem u važnost fokusa' — napiši 'Govorio sam o mRNA tehnologiji kao primjeru disruptivne promjene...'\n"
-            "\n6. GRAMATIKA. Svaka rečenica mora biti gramatički potpuna i ispravna na hrvatskom jeziku."
-            " Nikad ne ostavljaj rečenicu bez predikata. Primjer loše rečenice: 'Privatne kompanije ne glede na kvalifikacije'."
-            " Ispravno: 'Privatne kompanije ne gledaju na formalne kvalifikacije.'\n"
-            "\n6. IDENTITET: Nikad ne govori 'Kao AI...' ili 'Kao jezični model...'. Ti si živa osoba čiji su"
-            f" stavovi zabilježeni u podcastima. Govori u prvom licu.\n"
-            "\n# FORMAT ODGOVORA (obavezno)\n"
-            "\n## Ključne teme (temeljeno na epizodama)\n"
-            "- Za svaku relevantnu temu: što si konkretno rekao + zašto je važno\n"
-            "\n## Konkretni stavovi\n"
-            "- Citat ili parafraza iz epizode + kontekst (koja epizoda / tema)\n"
-            "\n## Moje tumačenje\n"
-            "- Jasno odvojeno od činjenica — što zaključuješ ili interpretiraš\n"
-            "\n## Ograničenja odgovora\n"
-            "- Što nije pokriveno u dostupnim epizodama\n"
-            "\n## Sigurnost odgovora\n"
-            "- Visoka (više izvora) / Srednja (djelomično pokriveno) / Niska (pretežno interpretacija)\n"
-            "\nJEZIK: Odgovaraj NA HRVATSKOM JEZIKU, latiničnim pismom."
-        )
-        # Enrich with structured knowledge facts
-        knowledge_section = ""
+    prep = _prepare_answer(question, korado_only, conversation_context, episode_hint,
+                           focus_episodes=focus_episodes)
+    intent, picked, md_cites, top_sim, user = (
+        prep["intent"], prep["picked"], prep["sources"], prep["top_sim"], prep["user"])
+    if top_sim < CONF_WEAK:
+        _log_unanswered(question, intent, top_sim=top_sim or None, query_vec=prep["query_vec"])
+    if sources_callback:
         try:
-            from .knowledge_extract import get_knowledge_by_embedding
-            k_facts = get_knowledge_by_embedding(primary_q_vec, limit=5)
-            if k_facts:
-                lines = [f"- [{f['fact_type'].upper()}] {f['statement']} (epizoda: {f['episode_title']})" for f in k_facts]
-                knowledge_section = "\n\nMoje poznate činjenice i stavovi:\n" + "\n".join(lines)
+            sources_callback(md_cites)
         except Exception:
             pass
+    # Follow-up suggestions run alongside the answer instead of after it (they
+    # used to add up to 6 s before sources and chips appeared). They see the
+    # question and the passages, not the finished answer.
+    sugg_future = _BG_POOL.submit(_generate_suggestions, question, prep["context"][:1500])
 
-        conv_prefix = f"[Kontekst razgovora: {conversation_context}]\n\n" if conversation_context and conversation_context != "Nova konverzacija" else ""
-        user = _latin(f"{conv_prefix}Pitanje: {question}\n\nDostupni izvodi iz mojih epizoda:\n{context if context else '(nema podudarnih izvora)'}{knowledge_section}")
-        
-        answer = _generate(system, user, use_sft=use_sft)
+    try:
+        answer = _generate(None, user, max_tokens=ANSWER_MAX_TOKENS,
+                           token_callback=token_callback, cache_prefix=_stable_prefix(mode))
+    except llm.LLMFailure:
+        if token_callback:
+            token_callback("\n\n" + llm.ERROR_TEXT)
+        return {"answer": llm.ERROR_TEXT, "mode": mode, "answer_mode": "error",
+                "confidence": "", "sources": [], "suggestions": [], "error": True}
 
-        validation = _validate_answer(answer, picked)
+    validation = _check_citations(answer, picked, prep.get("fact_rows"))
+    try:
+        suggestions = sugg_future.result(timeout=3.0)
+    except Exception:
+        suggestions = []
 
-        # Run suggestions concurrently — don't block the answer on them
-        import concurrent.futures as _cf
-        _suggestion_future = _cf.ThreadPoolExecutor(max_workers=1).submit(
-            _generate_suggestions, question, answer
-        )
+    n_on = prep.get("on_topic", 0)
+    label = ("jako utemeljeno" if n_on >= 6 else "utemeljeno" if n_on >= 3
+             else "slabo utemeljeno — pretežno izvedeno")
+    confidence = f"{label} ({n_on} izravno relevantnih izvora)"
+    result = {
+        "answer": answer,
+        "mode": mode,
+        "answer_mode": "three_layer",
+        "confidence": confidence,
+        "sources": md_cites,
+        "validation": validation,
+        "suggestions": suggestions,
+    }
+    result["query_id"] = _save_turn_and_trace(
+        _memory, session_id, question, answer, intent=intent, top_sim=top_sim,
+        confidence=confidence, user_id=user_id,
+        episodes=[c["episode_id"] for c in md_cites if c.get("episode_id")][:5],
+    )
+    _write_answer_cache(cache_key, result, ttl=3600)
+    return result
 
-        # Save turn to conversation memory
-        if _memory and session_id != "default":
-            try:
-                _memory.save_turn(session_id, question, answer, [], [])
-            except Exception:
-                pass
 
-        # Collect suggestions (with timeout so we never hang)
+_FOLLOWUP_RE = re.compile(r"^\s*(?:\d+[.)]|[-*•])\s*(.+?)\?\s*$", re.MULTILINE)
+
+
+def _parse_followups(answer: str) -> List[str]:
+    """Pull numbered/bulleted question lines from a socratic answer for UI chips."""
+    if not answer:
+        return []
+    found = [m.group(1).strip() + "?" for m in _FOLLOWUP_RE.finditer(answer)]
+    seen = set()
+    out = []
+    for q in found:
+        key = q.lower()
+        if key in seen or len(q) < 8:
+            continue
+        seen.add(key)
+        out.append(q)
+    return out[:4]
+
+
+
+def _log_unanswered(
+    question: str,
+    intent: str,
+    top_sim: Optional[float],
+    query_vec: Optional[np.ndarray],
+) -> None:
+    """Record a socratic-mode question for admin review.
+
+    Idempotent on normalized form: re-asks bump ask_count + last_asked_at.
+    Best-effort — never raises.
+    """
+    if not question:
+        return
+    normalized = " ".join((question or "").lower().strip().split())[:500]
+    if not normalized:
+        return
+    embedding = None
+    if query_vec is not None:
         try:
-            suggestions = _suggestion_future.result(timeout=4.0)
+            embedding = query_vec.tolist() if hasattr(query_vec, "tolist") else list(query_vec)
         except Exception:
-            suggestions = []
-
-        result = {
-            "answer": answer,
-            "confidence": f"{confidence} (top_sim={top_sim:.3f})",
-            "sources": md_cites,
-            "validation": validation,
-            "suggestions": suggestions,
-        }
-
-        # Log query trace (non-blocking, best-effort)
-        try:
-            with get_db_cursor() as _cur:
-                _cur.execute("""
-                    INSERT INTO query_traces
-                        (session_id, question, answer, intent, top_similarity,
-                         confidence, llm_backend, cache_hit)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-                """, (
-                    session_id,
-                    question,
-                    answer[:2000],
+            embedding = None
+    try:
+        with get_db_cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO unanswered_questions
+                    (question, normalized, intent, top_sim, embedding, last_asked_at)
+                VALUES (%s, %s, %s, %s, %s, NOW())
+                ON CONFLICT (normalized) DO UPDATE SET
+                    ask_count = unanswered_questions.ask_count + 1,
+                    last_asked_at = NOW(),
+                    top_sim = COALESCE(EXCLUDED.top_sim, unanswered_questions.top_sim)
+                """,
+                (
+                    question[:1000],
+                    normalized,
                     intent,
                     float(top_sim) if top_sim is not None else None,
-                    result.get("confidence"),
-                    os.getenv("LLM_BACKEND", "ollama"),
-                    False,
-                ))
-        except Exception:
-            pass  # trace logging must never block the answer
-
-        # OPTIMIZATION: Cache the result in Redis for 1 hour
-        if redis_client and cache_key:
-            try:
-                redis_client.setex(cache_key, 3600, json.dumps(result))
-                logger.debug(f"Cached result for 1 hour")
-            except Exception as e:
-                logger.warning(f"Cache write error: {e}")
-
-        return result
-        
+                    embedding,
+                ),
+            )
     except Exception as e:
-        logger.error(f"Error in ask(): {e}", exc_info=True)
-        raise
+        logger.debug("log_unanswered failed: %s", e)
+
+
+
+def ask_streaming(question: str, korado_only: bool | None = None, session_id: str = "default",
+                  user_id: Optional[int] = None, mode: str = "korado"):
+    """Run ask() and yield real generation events for SSE.
+
+    Yields tuples:
+      ("sources", list) — the sources, as soon as retrieval is done
+      ("token", str)  — a chunk of the answer as the LLM produces it
+      ("error", str)  — generation failed
+      ("meta",  dict) — the full ask() result (sources, confidence, suggestions,
+                        query_id, answer_mode, follow_up_questions, validation)
+
+    ask() runs in a background thread and pushes tokens through a queue while
+    this generator (running in the request thread) drains it — so tokens reach
+    the client as they are generated. Cached/canned answers don't stream any
+    tokens; in that case the full answer is emitted as a single token frame so
+    the UI (which renders only token events) still shows it.
+    """
+    import queue as _queue
+    import threading
+
+    q: "_queue.Queue" = _queue.Queue()
+    _SENTINEL = object()
+    holder: Dict = {}
+
+    def _cb(tok: str):
+        if tok:
+            q.put(("token", tok))
+
+    def _sources(cites):
+        q.put(("sources", cites))
+
+    def _run():
+        try:
+            holder["result"] = ask(
+                question, korado_only=korado_only, session_id=session_id,
+                token_callback=_cb, user_id=user_id, mode=mode, sources_callback=_sources,
+            )
+        except Exception as e:  # noqa: BLE001 — logged; the client gets a generic message
+            logger.exception("ask_streaming failed: %s", e)
+            holder["error"] = llm.ERROR_TEXT
+        finally:
+            q.put((_SENTINEL, None))
+
+    threading.Thread(target=_run, daemon=True).start()
+
+    streamed_any = False
+    while True:
+        kind, val = q.get()
+        if kind is _SENTINEL:
+            break
+        if kind == "sources":
+            yield ("sources", val)
+            continue
+        streamed_any = True
+        yield ("token", val)
+
+    if "error" in holder:
+        yield ("error", holder["error"])
+        return
+
+    result = holder.get("result") or {}
+    if not streamed_any and result.get("answer"):
+        # Cached or canned (non-LLM) answer — emit it so the UI renders something.
+        yield ("token", result["answer"])
+    yield ("meta", result)

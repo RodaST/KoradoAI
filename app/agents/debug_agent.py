@@ -1,4 +1,5 @@
 """DebugAgent — diagnoses live system issues by reading logs, DB state, and queue status."""
+import os
 from .base import BaseAgent
 from . import tools
 
@@ -84,7 +85,7 @@ TOOL_DEFINITIONS = [
 class DebugAgent(BaseAgent):
     def __init__(self):
         super().__init__(
-            model="claude-haiku-4-5-20251001",
+            model=os.getenv("ANTHROPIC_MODEL", "claude-haiku-5-5"),
             system_prompt=SYSTEM_PROMPT,
             tool_definitions=TOOL_DEFINITIONS,
         )

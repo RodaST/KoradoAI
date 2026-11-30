@@ -1,0 +1,35 @@
+# Secrets — must never enter an image layer
+.env
+.env.*
+cookies.txt
+
+# Version control and local tooling
+.git
+.gitignore
+.claude
+.vscode
+.idea
+
+# Large data; mounted as a volume instead
+data/
+backup_*/
+
+# Docs and dev scratch
+docs/
+*.md
+!README.md
+*.old
+
+# Python build artefacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+venv/
+.venv/
+.pytest_cache/
+
+# Database dumps and local credentials — never part of the build context
+backups/
+.admin-credentials.txt
+monitoring/
+*.log

@@ -1,0 +1,6 @@
+[Unit]
+Description=Korado — provjera da sustav radi
+
+[Service]
+Type=oneshot
+ExecStart=/home/roda/Desktop/korado/scripts/healthcheck.sh

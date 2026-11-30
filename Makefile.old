@@ -1,9 +1,0 @@
-clean:
-	@echo "🔥 Cleaning data (subs, rag_index, DB, status, audio)..."
-	rm -rf data/subs/*
-	rm -rf data/rag_index/*
-	rm -f  data/yt_hr_transcripts.db
-	rm -f  data/ingest_status.json
-	rm -rf data/audio/*
-	@echo "✅ Done. Next: run 'docker compose up --build'"
-

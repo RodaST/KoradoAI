@@ -1,0 +1,69 @@
+/* Korado · Admin, Content Studio, Analitika u istom stilu kao razgovor (chat.css).
+   Učitava se POSLIJE style.css i chat.css; samo nadjačava izgled, ne mijenja raspored skripti. */
+
+body { background: #fff; color: #0d0d0d; font-weight: 400; font-family: 'Ubuntu Sans', 'Inter', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif; }
+.page-shell { display: flex; height: 100vh; overflow: hidden; }
+.page-main { flex: 1; min-width: 0; display: flex; flex-direction: column; background: #fff; overflow: hidden; }
+
+/* zaglavlje stranice */
+.page-header { height: auto; min-height: 56px; padding: 18px 32px 14px; border-bottom: 0; background: #fff; display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+.page-header-left h2 { font-size: 24px; font-weight: 500; letter-spacing: -0.02em; margin: 0; color: #0d0d0d; }
+.page-header-left p { font-size: 14px; color: #8f8f8f; margin: 4px 0 0; }
+.page-body { background: #fff; padding: 8px 32px 48px; overflow-y: auto; flex: 1; }
+.page-body-inner { max-width: 1100px; margin: 0 auto; }
+
+/* kartice */
+.card { background: #fff; border: 1px solid rgba(0, 0, 0, 0.1); border-radius: 16px; box-shadow: none; overflow: hidden; }
+.card-header { padding: 18px 22px; border-bottom: 1px solid rgba(0, 0, 0, 0.08); background: #fff; }
+.card-header h3 { font-size: 16px; font-weight: 500; color: #0d0d0d; }
+.card-header p { font-size: 13px; color: #8f8f8f; }
+.card-body { padding: 20px 22px; }
+
+.stat-card { background: #fff; border: 1px solid rgba(0, 0, 0, 0.1); border-radius: 16px; box-shadow: none; padding: 18px 20px; }
+.stat-card-value { font-size: 28px; font-weight: 500; letter-spacing: -0.02em; color: #0d0d0d; }
+.stat-card-label { font-size: 12px; font-weight: 500; letter-spacing: 0.02em; color: #8f8f8f; }
+.stat-card-icon { background: #f4f4f4; color: #5d5d5d; border-radius: 12px; }
+
+/* gumbi */
+.btn { height: 36px; padding: 0 14px; border-radius: 999px; font-size: 14px; font-weight: 500; font-family: inherit; display: inline-flex; align-items: center; gap: 8px;
+       border: 1px solid rgba(0, 0, 0, 0.12); background: #fff; color: #0d0d0d; transition: background .12s, opacity .12s; }
+.btn-sm { height: 32px; padding: 0 12px; font-size: 13px; }
+.btn-primary { background: #0d0d0d; color: #fff; border-color: #0d0d0d; }
+.btn-primary:hover:not(:disabled) { background: #0d0d0d; opacity: .85; }
+.btn-ghost { background: #fff; }
+.btn-ghost:hover:not(:disabled) { background: #f4f4f4; }
+.btn-danger { background: #fff; color: #b91c1c; border-color: rgba(185, 28, 28, 0.3); }
+.btn-danger:hover:not(:disabled) { background: #fef2f2; }
+
+/* oznake */
+.badge { border-radius: 999px; font-weight: 500; padding: 3px 10px; font-size: 12px; }
+.badge-gray, .badge-blue { background: #f4f4f4; color: #5d5d5d; }
+
+/* tablice */
+.data-table th { font-size: 12px; font-weight: 500; text-transform: none; letter-spacing: 0; color: #8f8f8f; background: #fff; border-bottom: 1px solid rgba(0, 0, 0, 0.08); }
+.data-table td { font-size: 14px; border-bottom: 1px solid rgba(0, 0, 0, 0.06); color: #0d0d0d; }
+.data-table tbody tr:hover td { background: #f9f9f9; }
+
+/* akcije, upload, upozorenja */
+.action-card { border: 1px solid rgba(0, 0, 0, 0.1); border-radius: 16px; background: #fff; box-shadow: none; }
+.action-card:hover { background: #f9f9f9; border-color: rgba(0, 0, 0, 0.14); box-shadow: none; transform: none; }
+.action-card-icon { background: #f4f4f4; color: #0d0d0d; border-radius: 12px; }
+.drop-zone { border: 1.5px dashed rgba(0, 0, 0, 0.18); border-radius: 16px; background: #fff; }
+.drop-zone:hover, .drop-zone.drag-over { background: #f9f9f9; border-color: rgba(0, 0, 0, 0.3); }
+.alert { border-radius: 12px; }
+.progress-track { background: #f0f0f0; border-radius: 999px; }
+.progress-fill { background: #0d0d0d; border-radius: 999px; }
+
+input[type=text], input[type=email], input[type=number], input[type=search], input[type=url], select, textarea {
+    border-radius: 10px; font-family: inherit; }
+select, input[type=text], input[type=number] { border: 1px solid rgba(0, 0, 0, 0.12); }
+
+/* stari Tailwind naglasci → neutralno */
+.text-violet-600, .text-indigo-600, .text-blue-600 { color: #0d0d0d !important; }
+.bg-gray-900 { background: #0d0d0d !important; }
+
+@media (max-width: 768px) {
+    .page-shell .sb { display: none; }
+    .page-header { padding: 16px; }
+    .page-body { padding: 8px 16px 40px; }
+}

@@ -13,8 +13,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from app.database import (
-    get_connection,
-    atomic_transaction,
+    transaction,
     delete_episode_data,
     insert_segments_batch,
     update_episode_status,
@@ -121,16 +120,15 @@ def recover_ingestion(episode_title: str, guest_speaker: str = None):
         status.set_phase("writing_db", percent=93)
         logger.info("Storing segments in database...")
         
-        conn = get_connection()
-        with atomic_transaction(conn):
+        with transaction() as cur:
             # Delete old data for idempotent reprocessing
-            delete_episode_data(episode_db_id)
-            
+            delete_episode_data(episode_db_id, cur=cur)
+
             # Insert segments
-            insert_segments_batch(episode_db_id, segments)
-            
+            insert_segments_batch(episode_db_id, segments, cur=cur)
+
             # Update episode status to completed
-            update_episode_status(episode_db_id, "completed")
+            update_episode_status(episode_db_id, "completed", cur=cur)
         
         logger.info(f"✓ Stored {len(segments)} segments in database")
     except Exception as e:

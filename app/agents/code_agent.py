@@ -1,4 +1,5 @@
 """CodeAgent — analyzes the Korado codebase and proposes specific improvements or fixes."""
+import os
 from .base import BaseAgent
 from . import tools
 
@@ -96,7 +97,7 @@ TOOL_DEFINITIONS = [
 class CodeAgent(BaseAgent):
     def __init__(self):
         super().__init__(
-            model="claude-sonnet-4-6",
+            model=os.getenv("CODE_AGENT_MODEL", "claude-sonnet-5-5"),
             system_prompt=SYSTEM_PROMPT,
             tool_definitions=TOOL_DEFINITIONS,
         )

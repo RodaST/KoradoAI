@@ -1,0 +1,404 @@
+{
+  "fixtures": [
+    {
+      "question": "Što si govorio o umjetnoj inteligenciji ove jeseni?",
+      "intent": "factual",
+      "frozen_top1": {
+        "qa_id": 3029,
+        "episode_id": 78
+      }
+    },
+    {
+      "question": "Što misliš o raketi Starship i bazama na Mjesecu?",
+      "intent": "opinion",
+      "frozen_top1": {
+        "qa_id": 750,
+        "episode_id": 23
+      }
+    },
+    {
+      "question": "Bi li ih zabranio?",
+      "intent": "factual",
+      "frozen_top1": {
+        "qa_id": 3806,
+        "episode_id": 97
+      }
+    },
+    {
+      "question": "Što misliš o društvenim mrežama i djeci?",
+      "intent": "opinion",
+      "frozen_top1": {
+        "qa_id": 711,
+        "episode_id": 21
+      }
+    },
+    {
+      "question": "Sažmi emisiju od 14-04-2026",
+      "intent": "summary",
+      "frozen_top1": {
+        "qa_id": 1442,
+        "episode_id": 38
+      }
+    },
+    {
+      "question": "Kako se Koradov stav o Americi mijenjao kroz emisije?",
+      "intent": "factual",
+      "frozen_top1": {
+        "qa_id": 1308,
+        "episode_id": 40
+      }
+    },
+    {
+      "question": "Što bi rekao o kriptovalutama?",
+      "intent": "factual",
+      "frozen_top1": {
+        "qa_id": 3230,
+        "episode_id": 83
+      }
+    },
+    {
+      "question": "A zašto?",
+      "intent": "factual",
+      "frozen_top1": {
+        "qa_id": 1941,
+        "episode_id": 55
+      }
+    },
+    {
+      "question": "Što misliš o umjetnoj inteligenciji?",
+      "intent": "opinion",
+      "frozen_top1": {
+        "qa_id": 2613,
+        "episode_id": 68
+      }
+    },
+    {
+      "question": "Kakva će biti budućnost putovanja u svemir?",
+      "intent": "factual",
+      "frozen_top1": {
+        "qa_id": 3347,
+        "episode_id": 86
+      }
+    },
+    {
+      "question": "koliko je bitna rekreacija?",
+      "intent": "factual",
+      "frozen_top1": {
+        "qa_id": 1181,
+        "episode_id": 36
+      }
+    },
+    {
+      "question": "Koje su Koradove životne lekcije?",
+      "intent": "opinion",
+      "frozen_top1": {
+        "qa_id": 1114,
+        "episode_id": 33
+      }
+    },
+    {
+      "question": "A sto o knjigama?",
+      "intent": "factual",
+      "frozen_top1": {
+        "qa_id": 2667,
+        "episode_id": 69
+      }
+    },
+    {
+      "question": "Sto Korado misli o poduzetnistvu?",
+      "intent": "factual",
+      "frozen_top1": {
+        "qa_id": 1217,
+        "episode_id": 37
+      }
+    },
+    {
+      "question": "o americi",
+      "intent": "factual",
+      "frozen_top1": {
+        "qa_id": 960,
+        "episode_id": 29
+      }
+    },
+    {
+      "question": "opcenito o AI",
+      "intent": "factual",
+      "frozen_top1": {
+        "qa_id": 252,
+        "episode_id": 5
+      }
+    },
+    {
+      "question": "koje je najboju vrijeme za posjetu",
+      "intent": "factual",
+      "frozen_top1": {
+        "qa_id": 3063,
+        "episode_id": 79
+      }
+    },
+    {
+      "question": "da li korado radi primi nepozvane goste u zvjezdarnici Višnjan u obilasku",
+      "intent": "factual",
+      "frozen_top1": {
+        "qa_id": 3768,
+        "episode_id": 97
+      }
+    },
+    {
+      "question": "koji teleskop odabrati za kučnu upotrebu",
+      "intent": "factual",
+      "frozen_top1": {
+        "qa_id": 3581,
+        "episode_id": 92
+      }
+    },
+    {
+      "question": "koaj jebudućnost emisije expolra",
+      "intent": "factual",
+      "frozen_top1": {
+        "qa_id": 1,
+        "episode_id": 1
+      }
+    },
+    {
+      "question": "koja je uloga suvoditelja Elvisa u emisijama explore",
+      "intent": "factual",
+      "frozen_top1": {
+        "qa_id": 933,
+        "episode_id": 28
+      }
+    },
+    {
+      "question": "koja je uoga suvoditelja u emisijama explore",
+      "intent": "factual",
+      "frozen_top1": {
+        "qa_id": 1308,
+        "episode_id": 40
+      }
+    },
+    {
+      "question": "koja je uloga Elvisa u emisijama uz Korade",
+      "intent": "factual",
+      "frozen_top1": {
+        "qa_id": 1308,
+        "episode_id": 40
+      }
+    },
+    {
+      "question": "o svemiru i teleskopima",
+      "intent": "factual",
+      "frozen_top1": {
+        "qa_id": 635,
+        "episode_id": 20
+      }
+    },
+    {
+      "question": "koja je tvoja oredikcija buducnosti mladih osba",
+      "intent": "factual",
+      "frozen_top1": {
+        "qa_id": 1677,
+        "episode_id": 49
+      }
+    },
+    {
+      "question": "kako odgajati djecu",
+      "intent": "explanation",
+      "frozen_top1": {
+        "qa_id": 4210,
+        "episode_id": 124
+      }
+    },
+    {
+      "question": "reci mi malo vise o biomedicini",
+      "intent": "factual",
+      "frozen_top1": {
+        "qa_id": 4377,
+        "episode_id": 131
+      }
+    },
+    {
+      "question": "kakvo je stanje u americki i kakva joj je buducnost",
+      "intent": "factual",
+      "frozen_top1": {
+        "qa_id": 2612,
+        "episode_id": 68
+      }
+    },
+    {
+      "question": "u kakvom je amerika stanju i sta se predviđa",
+      "intent": "factual",
+      "frozen_top1": {
+        "qa_id": 62,
+        "episode_id": 2
+      }
+    },
+    {
+      "question": "kako učiti",
+      "intent": "explanation",
+      "frozen_top1": {
+        "qa_id": 2921,
+        "episode_id": 75
+      }
+    },
+    {
+      "question": "objasni mi rat u iranu",
+      "intent": "explanation",
+      "frozen_top1": {
+        "qa_id": 721,
+        "episode_id": 23
+      }
+    },
+    {
+      "question": "daj mi neke primjere kako to napraviti s djeteteom od 2 godine ili barem upute",
+      "intent": "explanation",
+      "frozen_top1": {
+        "qa_id": 415,
+        "episode_id": 11
+      }
+    },
+    {
+      "question": "kako treba odgajati djecu?",
+      "intent": "explanation",
+      "frozen_top1": {
+        "qa_id": 4210,
+        "episode_id": 124
+      }
+    },
+    {
+      "question": "Sumiraj najvažnije epizode",
+      "intent": "summary",
+      "frozen_top1": {
+        "qa_id": 1,
+        "episode_id": 1
+      }
+    },
+    {
+      "question": "reci mi sta znas o svemirskom programu",
+      "intent": "factual",
+      "frozen_top1": {
+        "qa_id": 4065,
+        "episode_id": 114
+      }
+    },
+    {
+      "question": "kako treba odgajati djecu",
+      "intent": "explanation",
+      "frozen_top1": {
+        "qa_id": 4210,
+        "episode_id": 124
+      }
+    },
+    {
+      "question": "Kako se sonda brani od topline?",
+      "intent": "explanation",
+      "frozen_top1": {
+        "qa_id": 296,
+        "episode_id": 9
+      }
+    },
+    {
+      "question": "kako napraviti teleskop",
+      "intent": "explanation",
+      "frozen_top1": {
+        "qa_id": 3574,
+        "episode_id": 92
+      }
+    },
+    {
+      "question": "kako znati dali je dijete nadareno",
+      "intent": "explanation",
+      "frozen_top1": {
+        "qa_id": 23,
+        "episode_id": 1
+      }
+    },
+    {
+      "question": "u kojem uzrastu djeci treba početi čitati slikovnice ili prie",
+      "intent": "factual",
+      "frozen_top1": {
+        "qa_id": 4141,
+        "episode_id": 119
+      }
+    },
+    {
+      "question": "koliko vremena trebam da vidim jesam li talentiran za nesto",
+      "intent": "factual",
+      "frozen_top1": {
+        "qa_id": 4186,
+        "episode_id": 122
+      }
+    },
+    {
+      "question": "kako pronaci za sto si talentiran",
+      "intent": "explanation",
+      "frozen_top1": {
+        "qa_id": 3578,
+        "episode_id": 92
+      }
+    },
+    {
+      "question": "Koje knjige preporučuje Korado?",
+      "intent": "factual",
+      "frozen_top1": {
+        "qa_id": 1554,
+        "episode_id": 46
+      }
+    },
+    {
+      "question": "koje nove vjestine treba uciti i na koji nacin",
+      "intent": "factual",
+      "frozen_top1": {
+        "qa_id": 2909,
+        "episode_id": 75
+      }
+    },
+    {
+      "question": "treba li ulagati u znanje i na koji nacin",
+      "intent": "factual",
+      "frozen_top1": {
+        "qa_id": 427,
+        "episode_id": 11
+      }
+    },
+    {
+      "question": "jeli bolje raditi u korporaciji ili privatnoj firmi",
+      "intent": "factual",
+      "frozen_top1": {
+        "qa_id": 1213,
+        "episode_id": 37
+      }
+    },
+    {
+      "question": "mozes li mi rezimirati najbolje epizode",
+      "intent": "factual",
+      "frozen_top1": {
+        "qa_id": 1519,
+        "episode_id": 45
+      }
+    },
+    {
+      "question": "kako radi spacex",
+      "intent": "explanation",
+      "frozen_top1": {
+        "qa_id": 2799,
+        "episode_id": 73
+      }
+    },
+    {
+      "question": "kako odgajati djecu?",
+      "intent": "explanation",
+      "frozen_top1": {
+        "qa_id": 4210,
+        "episode_id": 124
+      }
+    },
+    {
+      "question": "Što Korado misli o poduzetništvu?",
+      "intent": "factual",
+      "frozen_top1": {
+        "qa_id": 2328,
+        "episode_id": 62
+      }
+    }
+  ]
+}

@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="hr" class="h-full">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Privatnost · Mali Korado</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
+    <link rel="stylesheet" href="/style.css">
+</head>
+<body class="h-full bg-gray-50 text-gray-900">
+<div class="max-w-2xl mx-auto px-4 py-12">
+
+    <a href="/chat.html" class="text-sm text-violet-600 hover:underline"><i class="fas fa-arrow-left text-xs"></i> Natrag</a>
+
+    <h1 class="text-3xl font-semibold mt-4 mb-2">Izjava o privatnosti</h1>
+    <p class="text-gray-500 text-sm mb-8">Zadnja izmjena: 17. kolovoza 2026.</p>
+
+    <div class="bg-white rounded-2xl border border-gray-200 shadow-sm p-6 space-y-6 text-sm leading-relaxed text-gray-700">
+
+        <section>
+            <h2 class="font-semibold text-gray-900 mb-2">Što je Mali Korado</h2>
+            <p>Mali Korado odgovara na pitanja na temelju transkripata podcast epizoda. Odgovori se generiraju automatski i mogu biti netočni — nisu izjave stvarne osobe i ne predstavljaju savjet.</p>
+        </section>
+
+        <section>
+            <h2 class="font-semibold text-gray-900 mb-2">Koje podatke prikupljamo</h2>
+            <ul class="list-disc pl-5 space-y-1">
+                <li><strong>Podaci računa:</strong> email adresa, opcionalno ime, kriptirana lozinka (argon2 — izvorna lozinka se nigdje ne pohranjuje), datum registracije i zadnje prijave.</li>
+                <li><strong>Razgovori:</strong> pitanja koja postavite i odgovori koje dobijete, zajedno s izvorima.</li>
+                <li><strong>Ocjene:</strong> vaše 👍/👎 ocjene, odabrani razlog i tekst ispravka ako ga upišete.</li>
+                <li><strong>Tehnički zapisi:</strong> vrijeme upita, korišteni model i mjere pouzdanosti odgovora — za praćenje kvalitete sustava.</li>
+            </ul>
+            <p class="mt-2">Ne koristimo kolačiće za praćenje ni analitiku trećih strana. Jedini kolačić je onaj koji vas drži prijavljenima.</p>
+        </section>
+
+        <section>
+            <h2 class="font-semibold text-gray-900 mb-2">Zašto ih obrađujemo</h2>
+            <p>Da bismo omogućili prijavu, održali kontekst razgovora i poboljšali kvalitetu odgovora. Pravna osnova je vaša privola dana pri registraciji, koju možete povući u svakom trenutku brisanjem računa.</p>
+        </section>
+
+        <section>
+            <h2 class="font-semibold text-gray-900 mb-2">Kome se podaci prosljeđuju</h2>
+            <p>Tekst vašeg pitanja i pronađeni ulomci transkripata šalju se pružatelju jezičnog modela koji generira odgovor. Ako koristite izgovaranje odgovora, tekst odgovora šalje se servisu za sintezu govora. Podaci se ne prodaju niti koriste u marketinške svrhe.</p>
+        </section>
+
+        <section>
+            <h2 class="font-semibold text-gray-900 mb-2">Koliko dugo se čuvaju</h2>
+            <p>Razgovori se čuvaju dok ne obrišete razgovor ili račun. Tehnički zapisi upita brišu se nakon 90 dana. Ocjene se nakon brisanja računa zadržavaju u anonimiziranom obliku (bez veze s vama) jer služe mjerenju kvalitete.</p>
+        </section>
+
+        <section>
+            <h2 class="font-semibold text-gray-900 mb-2">Vaša prava</h2>
+            <p>Imate pravo na uvid, ispravak, brisanje i prijenos svojih podataka te na prigovor obradi. Pojedini razgovor brišete iz bočnog izbornika. Cijeli račun sa svim podacima brišete gumbom ispod — brisanje je trajno i nepovratno.</p>
+            <button onclick="deleteAccount()"
+                    class="mt-3 rounded-xl border border-red-300 text-red-600 text-sm font-medium px-4 py-2 hover:bg-red-50 transition">
+                <i class="fas fa-trash text-xs"></i> Obriši moj račun i sve podatke
+            </button>
+            <p id="deleteStatus" class="hidden mt-2 text-sm"></p>
+        </section>
+
+        <section>
+            <h2 class="font-semibold text-gray-900 mb-2">Kontakt</h2>
+            <p>Za sva pitanja o obradi podataka javite se voditelju obrade na adresu navedenu pri dobivanju pristupa aplikaciji.</p>
+        </section>
+    </div>
+</div>
+
+<script>
+async function deleteAccount() {
+    if (!confirm('Trajno obrisati račun i sve razgovore? Ova radnja je nepovratna.')) return;
+    if (!confirm('Jeste li sigurni? Podaci se ne mogu vratiti.')) return;
+
+    const statusEl = document.getElementById('deleteStatus');
+    statusEl.classList.remove('hidden');
+    statusEl.textContent = 'Brišem…';
+    try {
+        const resp = await fetch('/auth/me', { method: 'DELETE', credentials: 'same-origin' });
+        if (resp.ok) {
+            statusEl.textContent = 'Račun je obrisan. Odjavljujem vas…';
+            setTimeout(() => window.location.href = '/login.html', 1500);
+        } else if (resp.status === 401) {
+            statusEl.textContent = 'Niste prijavljeni.';
+        } else {
+            statusEl.textContent = 'Brisanje nije uspjelo. Pokušajte ponovno.';
+        }
+    } catch (_) {
+        statusEl.textContent = 'Poslužitelj nije dostupan.';
+    }
+}
+</script>
+</body>
+</html>

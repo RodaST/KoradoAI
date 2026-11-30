@@ -9,8 +9,8 @@ import sys
 import os
 sys.path.insert(0, '/app')
 
-from app.database import get_db_cursor, atomic_transaction, get_connection
-from app.ingest import _transcribe_with_whisper, merge_short_segments, dedupe_and_merge_segments, insert_segments_batch
+from app.database import get_db_cursor, transaction, insert_segments_batch
+from app.ingest import merge_short_segments, dedupe_and_merge_segments
 from app.qa_extract import extract_qa_for_episode
 from app.rag import build_index
 import logging
@@ -74,9 +74,8 @@ def re_ingest_episode(episode_id: int):
     
     # Step 5: Insert merged segments
     logger.info("Inserting new segments...")
-    conn = get_connection()
-    with atomic_transaction(conn):
-        insert_segments_batch(episode_id, segments)
+    with transaction() as cur:
+        insert_segments_batch(episode_id, segments, cur=cur)
     
     # Step 6: Extract QA pairs with LLM (new optimization)
     logger.info("Extracting QA pairs with LLM...")

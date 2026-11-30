@@ -1,17 +1,31 @@
 
+# Every service rotates its Docker log: 3 files x 10 MB, so a chatty worker
+# cannot fill the disk.
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   postgres:
-    image: ankane/pgvector:latest
+    # Pinned to the exact image the database volume was created with (was
+    # :latest = PostgreSQL 15 + pgvector). A floating tag could pull a new major
+    # version that refuses to start on the existing data directory.
+    image: ankane/pgvector@sha256:956744bd14e9cbdf639c61c2a2a7c7c2c48a9c8cdd42f7de4ac034f4e96b90f8
+    logging: *default-logging
     restart: unless-stopped
     environment:
       - POSTGRES_DB=korado
       - POSTGRES_USER=korado
-      - POSTGRES_PASSWORD=korado_secure_password
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./init.sql:/docker-entrypoint-initdb.d/init.sql
     ports:
-      - "5432:5432"
+      # Loopback only: Docker's port publishing bypasses host firewall rules,
+      # so "5432:5432" put the database on the public internet.
+      - "127.0.0.1:5432:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U korado"]
       interval: 5s
@@ -20,50 +34,73 @@ services:
 
   redis:
     image: redis:7-alpine
+    logging: *default-logging
     restart: unless-stopped
-    ports:
-      - "6379:6379"
+    # Unauthenticated Redis held every chat session and the RQ job queue; an
+    # attacker who can enqueue a job gets code execution in the worker.
+    command: redis-server --requirepass ${REDIS_PASSWORD:?REDIS_PASSWORD must be set}
+    # Reachable only over the compose network — no host port.
+    expose:
+      - "6379"
 
   web:
+    # web and worker run the same code: one build, one tagged image, used by both
+    # (was two identical ~8 GB images, korado-web and korado-worker).
     build: .
-    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+    image: korado-app:latest
+    logging: *default-logging
+    restart: unless-stopped
+    # --workers 1: BGE-M3 (~2.2GB) loads per worker; 2 workers OOM on this host (F21).
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1
     volumes:
-      - ./:/app
-      - ./cookies.txt:/app/cookies.txt
+      # Only the data directory is mounted. Mounting ./ put .env, cookies.txt
+      # and .git inside a container whose agent tools can read files.
+      - ./data:/app/data
+      # Persist HF model downloads (BGE-M3 ~2.2GB, reranker, pyannote) across
+      # container recreations — otherwise every recreate re-downloads them.
+      - hf_cache:/home/app/.cache/huggingface
     environment:
-      - REDIS_URL=redis://redis:6379/0
-      - DATABASE_URL=postgresql://korado:korado_secure_password@postgres:5432/korado
+      - REDIS_URL=redis://:${REDIS_PASSWORD}@redis:6379/0
+      - DATABASE_URL=postgresql://korado:${POSTGRES_PASSWORD}@postgres:5432/korado
       - DATA_DIR=/app/data
-      - LLM_BACKEND=${LLM_BACKEND:-ollama}
-      - OLLAMA_BASE_URL=${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
-      - OLLAMA_MODEL=${OLLAMA_MODEL:-llama3.1:8b}
-      - OLLAMA_ANSWER_MODEL=${OLLAMA_ANSWER_MODEL:-llama3.2:3b}
-      - OLLAMA_TIMEOUT_SMALL=${OLLAMA_TIMEOUT_SMALL:-180}
-      - OLLAMA_TIMEOUT_LARGE=${OLLAMA_TIMEOUT_LARGE:-600}
-      - OLLAMA_NUM_PREDICT=${OLLAMA_NUM_PREDICT:-256}
-      - MAX_CONTEXT_CHARS=${MAX_CONTEXT_CHARS:-2200}
-      - OPENAI_API_KEY=${OPENAI_API_KEY}
-      - OPENAI_MODEL=${OPENAI_MODEL:-gpt-4o-mini}
-      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
-      - ANTHROPIC_MODEL=${ANTHROPIC_MODEL:-claude-haiku-4-5-20251001}
+      - MAX_CONTEXT_CHARS=${MAX_CONTEXT_CHARS:-30000}
+      - TOP_K=${TOP_K:-20}
+      - MAX_CONTEXT_ITEMS=${MAX_CONTEXT_ITEMS:-20}
+      - ANSWER_EFFORT=${ANSWER_EFFORT:-low}
+      - NUM_QUERY_REWRITES=${NUM_QUERY_REWRITES:-2}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+      - ANTHROPIC_MODEL=${ANTHROPIC_MODEL:-claude-haiku-5-5}
       - ELEVENLABS_API_KEY=${ELEVENLABS_API_KEY:-}
       - ELEVENLABS_VOICE_ID=${ELEVENLABS_VOICE_ID:-}
       - ELEVENLABS_MODEL=${ELEVENLABS_MODEL:-eleven_multilingual_v2}
       - TTS_LANGUAGE=${TTS_LANGUAGE:-hr}
       - KORADO_NAME=${KORADO_NAME:-Korado}
       - GUEST_NAME=${GUEST_NAME:-Korado}
-      - EMBEDDING_MODEL=${EMBEDDING_MODEL:-sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2}
+      - EMBEDDING_MODEL=${EMBEDDING_MODEL:-BAAI/bge-m3}
       - EMBEDDINGS_BACKEND=${EMBEDDINGS_BACKEND:-local}
-      - ENABLE_MULTI_QUERY=${ENABLE_MULTI_QUERY:-false}
+      - ENABLE_RERANK=${ENABLE_RERANK:-false}
+      - RERANK_MODEL=${RERANK_MODEL:-BAAI/bge-reranker-v2-m3}
+      - RERANK_HARD_CUTOFF=${RERANK_HARD_CUTOFF:--1000}
+      - RERANK_MIN_SCORE=${RERANK_MIN_SCORE:--1000}
       - HF_TOKEN=${HF_TOKEN:-}
       - WHISPER_MODEL=${WHISPER_MODEL:-large-v3-turbo}
       - WHISPER_DEVICE=${WHISPER_DEVICE:-cpu}
       - WHISPER_COMPUTE_TYPE=${WHISPER_COMPUTE_TYPE:-int8_float32}
       - ENABLE_DIARIZATION=${ENABLE_DIARIZATION:-true}
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
+      - ADMIN_TOKEN=${ADMIN_TOKEN:-}
+      - SESSION_TTL_DAYS=${SESSION_TTL_DAYS:-30}
+      - PUBLIC_ORIGIN=${PUBLIC_ORIGIN:-http://localhost:8000}
+      - COOKIE_SECURE=${COOKIE_SECURE:-false}
+      - TRUST_PROXY_HEADERS=${TRUST_PROXY_HEADERS:-false}
+      - ASK_DAILY_LIMIT=${ASK_DAILY_LIMIT:-30}
+      - ASK_BURST_PER_MIN=${ASK_BURST_PER_MIN:-10}
+      - TTS_DAILY_LIMIT=${TTS_DAILY_LIMIT:-10}
+      - FEEDBACK_DAILY_LIMIT=${FEEDBACK_DAILY_LIMIT:-60}
     ports:
-      - "8000:8000"
+      # The tunnel reaches this over the compose network; the host port is for
+      # local access only.
+      - "127.0.0.1:8000:8000"
     depends_on:
       postgres:
         condition: service_healthy
@@ -72,42 +109,32 @@ services:
 
   worker:
     build: .
-    command: rq worker --url redis://redis:6379/0 korado
+    image: korado-app:latest
+    logging: *default-logging
+    command: sh -c 'rq worker --url "$$REDIS_URL" korado'
     volumes:
-      - ./:/app
-      - ./cookies.txt:/app/cookies.txt
+      - ./data:/app/data
+      - hf_cache:/home/app/.cache/huggingface
     environment:
-      - REDIS_URL=redis://redis:6379/0
-      - DATABASE_URL=postgresql://korado:korado_secure_password@postgres:5432/korado
+      - REDIS_URL=redis://:${REDIS_PASSWORD}@redis:6379/0
+      - DATABASE_URL=postgresql://korado:${POSTGRES_PASSWORD}@postgres:5432/korado
       - DATA_DIR=/app/data
-      - LLM_BACKEND=${LLM_BACKEND:-ollama}
-      - OLLAMA_BASE_URL=${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
-      - OLLAMA_MODEL=${OLLAMA_MODEL:-llama3.1:8b}
-      - OLLAMA_ANSWER_MODEL=${OLLAMA_ANSWER_MODEL:-llama3.2:3b}
-      - OLLAMA_TIMEOUT_SMALL=${OLLAMA_TIMEOUT_SMALL:-180}
-      - OLLAMA_TIMEOUT_LARGE=${OLLAMA_TIMEOUT_LARGE:-600}
-      - OLLAMA_NUM_PREDICT=${OLLAMA_NUM_PREDICT:-256}
-      - MAX_CONTEXT_CHARS=${MAX_CONTEXT_CHARS:-2200}
-      - EMBEDDING_MODEL=${EMBEDDING_MODEL:-sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2}
+      - MAX_CONTEXT_CHARS=${MAX_CONTEXT_CHARS:-30000}
+      - EMBEDDING_MODEL=${EMBEDDING_MODEL:-BAAI/bge-m3}
       - EMBEDDINGS_BACKEND=${EMBEDDINGS_BACKEND:-local}
-      - ENABLE_MULTI_QUERY=${ENABLE_MULTI_QUERY:-false}
-      - OPENAI_API_KEY=${OPENAI_API_KEY}
-      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
-      - ANTHROPIC_MODEL=${ANTHROPIC_MODEL:-claude-haiku-4-5-20251001}
-      - HF_TOKEN=${HF_TOKEN}
-      - GROQ_API_KEY=${GROQ_API_KEY}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+      - ANTHROPIC_MODEL=${ANTHROPIC_MODEL:-claude-haiku-5-5}
+      - HF_TOKEN=${HF_TOKEN:-}
+      - GROQ_API_KEY=${GROQ_API_KEY:-}
       - USE_GROQ_WHISPER=${USE_GROQ_WHISPER:-false}
       - GROQ_WHISPER_MODEL=${GROQ_WHISPER_MODEL:-whisper-large-v3-turbo}
       - WHISPER_MODEL=${WHISPER_MODEL:-large-v3-turbo}
       - WHISPER_DEVICE=${WHISPER_DEVICE:-cpu}
       - WHISPER_COMPUTE_TYPE=${WHISPER_COMPUTE_TYPE:-int8_float32}
       - ENABLE_DIARIZATION=${ENABLE_DIARIZATION:-true}
-      - HF_TOKEN=${HF_TOKEN:-}
-      - ENABLE_DIARIZATION=${ENABLE_DIARIZATION:-true}
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
     healthcheck:
-      test: ["CMD", "python", "-c", "import redis; redis.Redis(host='redis', port=6379).ping()"]
+      test: ["CMD", "python", "-c", "import os,redis; redis.from_url(os.environ['REDIS_URL']).ping()"]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -118,22 +145,7 @@ services:
         condition: service_started
     restart: unless-stopped
 
-  prometheus:
-    image: prom/prometheus:latest
-    volumes:
-      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
-    ports:
-      - "9090:9090"
-    command:
-      - --config.file=/etc/prometheus/prometheus.yml
-
-  grafana:
-    image: grafana/grafana:latest
-    ports:
-      - "3000:3000"
-    environment:
-      - GF_SECURITY_ADMIN_PASSWORD=admin
-    restart: unless-stopped
 
 volumes:
   postgres_data:
+  hf_cache:

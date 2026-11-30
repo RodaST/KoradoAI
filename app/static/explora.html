@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="hr">
+<head>
+<meta charset="UTF-8">
+<script>if (!location.search.includes('samostalno')) location.replace('/chat.html#emisije');</script>
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Explora — emisije i teme</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
+<style>
+  :root { --ink:#18181b; --muted:#71717a; --line:#e4e4e7; --soft:#f4f4f5; --accent:#4f46e5; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; color:var(--ink); background:#fff; }
+  header { position:sticky; top:0; background:#fff; border-bottom:1px solid var(--line); z-index:2; }
+  .wrap { max-width: 860px; margin: 0 auto; padding: 0 16px; }
+  .top { display:flex; align-items:center; gap:12px; padding:14px 0 10px; }
+  .top a { color:var(--muted); text-decoration:none; font-size:.875rem; }
+  .top h1 { font-size:1.125rem; margin:0; flex:1; }
+  .tabs { display:inline-flex; background:var(--soft); border-radius:999px; padding:3px; }
+  .tab { border:0; background:transparent; padding:6px 14px; border-radius:999px; cursor:pointer; font-size:.8125rem; color:#52525b; }
+  .tab.active { background:#fff; color:var(--ink); box-shadow:0 1px 2px rgba(0,0,0,.08); }
+  .search { width:100%; margin:0 0 12px; padding:9px 12px; border:1px solid var(--line); border-radius:10px; font-size:.9rem; }
+  .count { color:var(--muted); font-size:.8rem; margin:0 0 8px; }
+  details { border:1px solid var(--line); border-radius:12px; margin:0 0 10px; background:#fff; }
+  summary { cursor:pointer; padding:12px 14px; list-style:none; }
+  summary::-webkit-details-marker { display:none; }
+  .t { font-weight:600; font-size:.95rem; }
+  .meta { color:var(--muted); font-size:.78rem; margin-top:2px; }
+  .short { color:#3f3f46; font-size:.875rem; margin-top:6px; line-height:1.45; }
+  .chips { display:flex; flex-wrap:wrap; gap:6px; margin-top:8px; }
+  .chip { background:var(--soft); border-radius:999px; padding:2px 9px; font-size:.75rem; color:#3f3f46; }
+  .body { padding:0 14px 14px; font-size:.9rem; line-height:1.55; border-top:1px solid var(--soft); }
+  .body h2, .body h3 { font-size:.95rem; margin:14px 0 4px; }
+  .body ul { padding-left:20px; margin:6px 0; }
+  .body p { margin:6px 0; }
+  blockquote { margin:6px 0; padding:4px 10px; border-left:3px solid var(--accent); color:#3f3f46; font-style:italic; }
+  .ask { display:inline-block; margin-top:10px; font-size:.8rem; color:var(--accent); text-decoration:none; }
+  .empty { color:var(--muted); padding:24px 0; text-align:center; }
+</style>
+</head>
+<body>
+<header>
+  <div class="wrap">
+    <div class="top">
+      <a href="/"><i class="fas fa-arrow-left"></i> Chat</a>
+      <h1>Explora</h1>
+      <div class="tabs">
+        <button class="tab active" id="tabEp" onclick="show('ep')">Emisije</button>
+        <button class="tab" id="tabTop" onclick="show('top')">Teme</button>
+      </div>
+    </div>
+    <input class="search" id="q" placeholder="Traži po naslovu, temi ili sadržaju…" oninput="render()">
+  </div>
+</header>
+<main class="wrap">
+  <p class="count" id="count"></p>
+  <div id="list"><p class="empty">Učitavam…</p></div>
+</main>
+<script>
+let tab = 'ep', episodes = [], topics = [];
+
+function esc(t) { const d = document.createElement('div'); d.textContent = t ?? ''; return d.innerHTML; }
+
+// Small, safe Markdown subset: headings, bold, italics, bullet lists, paragraphs.
+function md(text) {
+  const out = []; let inList = false;
+  for (const raw of (text || '').split('\n')) {
+    let line = esc(raw.trim());
+    line = line.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>').replace(/(^|\s)\*(\S.+?)\*(?=\s|$)/g, '$1<em>$2</em>');
+    const li = /^[-*•]\s+(.*)/.exec(line);
+    if (li) { if (!inList) { out.push('<ul>'); inList = true; } out.push(`<li>${li[1]}</li>`); continue; }
+    if (inList) { out.push('</ul>'); inList = false; }
+    const h = /^(#{1,4})\s+(.*)/.exec(line);
+    if (h) out.push(`<h3>${h[2]}</h3>`);
+    else if (line) out.push(`<p>${line}</p>`);
+  }
+  if (inList) out.push('</ul>');
+  return out.join('');
+}
+
+function fmtDate(iso) { if (!iso) return ''; const [y, m, d] = iso.split('-'); return `${+d}. ${+m}. ${y}.`; }
+
+function askLink(q, mode) {
+  return `<a class="ask" href="/chat.html?mode=${mode}&q=${encodeURIComponent(q)}"><i class="fas fa-comment"></i> Pitaj o ovome</a>`;
+}
+
+function show(t) {
+  tab = t;
+  document.getElementById('tabEp').classList.toggle('active', t === 'ep');
+  document.getElementById('tabTop').classList.toggle('active', t === 'top');
+  render();
+}
+
+function matches(obj, q) { return !q || JSON.stringify(obj).toLowerCase().includes(q); }
+
+function render() {
+  const q = document.getElementById('q').value.trim().toLowerCase();
+  const list = document.getElementById('list');
+  const count = document.getElementById('count');
+  if (tab === 'ep') {
+    const rows = episodes.filter(e => matches(e, q));
+    count.textContent = `${rows.length} od ${episodes.length} emisija`;
+    list.innerHTML = rows.map(e => `
+      <details>
+        <summary>
+          <div class="t">${esc(e.title.replace(/-$/, ''))}</div>
+          <div class="meta">${fmtDate(e.air_date)}${e.duration_seconds ? ' · ' + Math.round(e.duration_seconds / 60) + ' min' : ''}</div>
+          ${e.summary_short ? `<div class="short">${esc(e.summary_short)}</div>` : ''}
+          ${e.topics?.length ? `<div class="chips">${e.topics.map(t => `<span class="chip">${esc(t)}</span>`).join('')}</div>` : ''}
+        </summary>
+        <div class="body">
+          ${e.summary_long ? md(e.summary_long) : '<p class="meta">Sažetak još nije napravljen.</p>'}
+          ${e.key_quotes?.length ? '<h3>Citati</h3>' + e.key_quotes.map(c => `<blockquote>${esc(c)}</blockquote>`).join('') : ''}
+          ${/^https:\/\//.test(e.audio_url || '') ? `<audio controls preload="none" src="${esc(e.audio_url)}" style="width:100%;margin-top:10px;"></audio>` : ''}
+          ${askLink('Sažmi emisiju ' + (e.air_date ? fmtDate(e.air_date).replace(/ /g, '') : e.title.replace(/-$/, '')), 'explora')}
+        </div>
+      </details>`).join('') || '<p class="empty">Ništa ne odgovara pretrazi.</p>';
+  } else {
+    const rows = topics.filter(t => matches(t, q));
+    count.textContent = topics.length ? `${rows.length} od ${topics.length} tema` : '';
+    list.innerHTML = rows.map(t => `
+      <details>
+        <summary>
+          <div class="t">${esc(t.title)}</div>
+          <div class="meta">${t.episode_count} emisija · ${t.fact_count} izjava · ${fmtDate(t.first_date)} – ${fmtDate(t.last_date)}</div>
+          ${t.keywords?.length ? `<div class="chips">${t.keywords.map(k => `<span class="chip">${esc(k)}</span>`).join('')}</div>` : ''}
+        </summary>
+        <div class="body">${md(t.card)}${askLink('Što misliš o temi: ' + t.title + '?', 'korado')}</div>
+      </details>`).join('') || '<p class="empty">Teme još nisu izgrađene.</p>';
+  }
+}
+
+async function load() {
+  try {
+    const [a, b] = await Promise.all([fetch('/explora/episodes'), fetch('/explora/topics')]);
+    if (a.status === 401 || b.status === 401) { location.href = '/login.html'; return; }
+    episodes = (await a.json()).episodes || [];
+    topics = (await b.json()).topics || [];
+  } catch (_) {
+    document.getElementById('list').innerHTML = '<p class="empty">Greška pri učitavanju.</p>';
+    return;
+  }
+  render();
+}
+load();
+</script>
+</body>
+</html>

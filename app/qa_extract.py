@@ -1,6 +1,6 @@
 import os, re, json
 from pathlib import Path
-from .database import get_db_cursor, insert_qa_pairs_batch, atomic_transaction, get_connection
+from .database import get_db_cursor, insert_qa_pairs_batch, transaction
 import logging
 
 logger = logging.getLogger("korado.qa_extract")
@@ -20,7 +20,7 @@ _EXTRACT_SYSTEM = (
 def _build_extract_prompt(text: str, guest_name: str) -> str:
     return f"""Izvuci parove pitanje-odgovor iz sljedećeg transkripta podcast razgovora.
 
-KONTEKST: Razgovor ima VODITELJA (koji postavlja pitanja) i GOSTA {guest_name} (koji odgovara).
+KONTEKST: Razgovor ima VODITELJA (koji postavlja pitanja) i GOSTA {guest_name} (koji odgovara). Kad tekst ima oznake VODITELJ: i KORADO:, one govore tko što izgovara.
 Cilj: pohraniti znanje i stavove gosta {guest_name} u obliku Q&A.
 
 PRAVILA:
@@ -28,13 +28,15 @@ PRAVILA:
 2. "answer" mora biti ISKLJUČIVO odgovor gosta {guest_name} — nikad odgovor voditelja
 3. Odgovor mora biti potpun i razumljiv sam po sebi
 4. Ne izmišljaj — koristi samo ono što piše u tekstu
-5. Ako nema jasnih parova, vrati prazan niz
+5. Ako gost nije odgovorio na pitanje, NE vraćaj taj par (ne piši "nije odgovoreno")
+6. "start" je broj sekundi iz oznake [123s-150s] odlomka u kojem počinje gostov odgovor
+7. Ako nema jasnih parova, vrati prazan niz
 
 TRANSKRIPT:
 {text}
 
 Vrati JSON array (bez ikakvih objašnjenja, samo JSON):
-[{{"question": "...", "answer": "..."}}, ...]
+[{{"question": "...", "answer": "...", "start": 123}}, ...]
 
 Ako nema parova: []"""
 
@@ -56,13 +58,19 @@ def _parse_json_pairs(raw: str, start_time: float, end_time: float) -> list:
             continue
         q = str(item.get("question", "")).strip()
         a = str(item.get("answer", "")).strip()
+        try:
+            a_start = float(item.get("start"))
+            if not (start_time - 1 <= a_start <= end_time + 1):
+                a_start = start_time
+        except (TypeError, ValueError):
+            a_start = start_time
         if len(q) >= MIN_Q and len(a) >= MIN_A:
             pairs.append({
                 "question": q,
                 "answer": a,
                 "q_start": start_time,
                 "q_end": end_time,
-                "a_start": start_time,
+                "a_start": a_start,
                 "a_end": end_time,
                 "speaker": GUEST_NAME,
             })
@@ -71,20 +79,13 @@ def _parse_json_pairs(raw: str, start_time: float, end_time: float) -> list:
 
 def _extract_with_anthropic(text: str, start_time: float, end_time: float) -> list:
     """Use Claude Haiku for high-quality JSON-structured QA extraction."""
-    import anthropic as _anthropic
-    api_key = os.getenv("ANTHROPIC_API_KEY")
-    if not api_key:
+    from . import llm
+    if not os.getenv("ANTHROPIC_API_KEY"):
         return []
     guest_name = os.getenv("GUEST_NAME", "Korado")
     try:
-        client = _anthropic.Anthropic(api_key=api_key)
-        msg = client.messages.create(
-            model=os.getenv("ANTHROPIC_MODEL", "claude-haiku-4-5-20251001"),
-            max_tokens=1024,
-            system=_EXTRACT_SYSTEM,
-            messages=[{"role": "user", "content": _build_extract_prompt(text, guest_name)}],
-        )
-        raw = msg.content[0].text
+        raw = llm.complete(_build_extract_prompt(text, guest_name), _EXTRACT_SYSTEM,
+                           max_tokens=4000, effort="low")
         pairs = _parse_json_pairs(raw, start_time, end_time)
         logger.debug("Anthropic extraction: %d pairs from %d chars", len(pairs), len(text))
         return pairs
@@ -101,98 +102,8 @@ def is_question(t: str) -> bool:
     return any(lower.startswith(w) for w in Q_WORDS)
 
 def extract_qa_with_llm(text: str, start_time: float, end_time: float) -> list:
-    """
-    Extract Q&A pairs using the best available LLM backend:
-    - Anthropic Claude Haiku (if ANTHROPIC_API_KEY set) — JSON output, most reliable
-    - Ollama llama3.2:3b (fallback) — text parsing, good enough for local use
-    Includes retry logic with exponential backoff.
-    """
-    # Prefer Anthropic when key is available — better JSON compliance
-    if os.getenv("ANTHROPIC_API_KEY"):
-        return _extract_with_anthropic(text, start_time, end_time)
-
-    import requests
-    import time
-
-    max_retries = 3
-    base_delay = 2
-
-    guest_name = os.getenv("GUEST_NAME", "Korado")
-
-    for attempt in range(max_retries):
-        try:
-            ollama_base_url = os.getenv("OLLAMA_BASE_URL", "http://host.docker.internal:11434")
-            prompt = _build_extract_prompt(text, guest_name)
-
-            response = requests.post(
-                f"{ollama_base_url}/api/generate",
-                json={
-                    "model": "llama3.2:3b",
-                    "prompt": prompt,
-                    "stream": False,
-                    "options": {
-                        "temperature": 0.1,
-                        "num_predict": 600,
-                    },
-                },
-                timeout=90,
-            )
-
-            if response.status_code != 200:
-                logger.warning("Ollama extraction status %s (attempt %d/%d)",
-                               response.status_code, attempt + 1, max_retries)
-                if attempt < max_retries - 1:
-                    time.sleep(base_delay * (2 ** attempt))
-                    continue
-                return []
-
-            raw = response.json().get("response", "").strip()
-            if not raw or raw.upper() == "NEMA":
-                return []
-
-            # Try JSON parse first (newer Ollama models often comply)
-            pairs = _parse_json_pairs(raw, start_time, end_time)
-            if pairs:
-                return pairs
-
-            # Fallback: line-by-line "P:" / "O:" parsing
-            qa_pairs = []
-            lines = raw.split('\n')
-            current_q = None
-            for line in lines:
-                line = line.strip()
-                if line.startswith("P:"):
-                    current_q = line[2:].strip()
-                elif line.startswith("O:") and current_q:
-                    answer = line[2:].strip()
-                    if len(answer) >= MIN_A and len(current_q) >= MIN_Q:
-                        qa_pairs.append({
-                            "question": current_q,
-                            "answer": answer,
-                            "q_start": start_time,
-                            "q_end": end_time,
-                            "a_start": start_time,
-                            "a_end": end_time,
-                            "speaker": GUEST_NAME,
-                        })
-                    current_q = None
-            return qa_pairs
-
-        except requests.exceptions.Timeout:
-            logger.warning("Ollama extraction timeout (attempt %d/%d)", attempt + 1, max_retries)
-            if attempt < max_retries - 1:
-                time.sleep(base_delay * (2 ** attempt))
-                continue
-            return []
-
-        except Exception as e:
-            logger.warning("Ollama extraction error: %s (attempt %d/%d)", e, attempt + 1, max_retries)
-            if attempt < max_retries - 1:
-                time.sleep(base_delay * (2 ** attempt))
-                continue
-            return []
-
-    return []
+    """Extract Q&A pairs with Claude (JSON output)."""
+    return _extract_with_anthropic(text, start_time, end_time)
 
 def extract_qa_for_episode(episode_db_id: int) -> int:
     """
@@ -204,7 +115,7 @@ def extract_qa_for_episode(episode_db_id: int) -> int:
         with get_db_cursor() as cur:
             # Get all segments for this episode
             cur.execute("""
-                SELECT start_time, end_time, text 
+                SELECT start_time, end_time, COALESCE(labeled_text, text) AS text
                 FROM segments
                 WHERE episode_id = %s 
                 ORDER BY start_time ASC
@@ -276,16 +187,12 @@ def extract_qa_for_episode(episode_db_id: int) -> int:
             
             logger.info(f"Pattern matching extracted {len(qa_pairs)} Q&A pairs")
 
-        # Insert Q&A pairs in a transaction
+        # Insert Q&A pairs in one real transaction: delete-for-reprocessing and
+        # insert commit together, so a failure can't wipe an episode's QA pairs.
         if qa_pairs:
-            conn = get_connection()
-            with atomic_transaction(conn):
-                # Delete old Q&A pairs for idempotent reprocessing
-                with get_db_cursor() as cur:
-                    cur.execute("DELETE FROM qa_pairs WHERE episode_id = %s", (episode_db_id,))
-                
-                # Insert new Q&A pairs
-                insert_qa_pairs_batch(episode_db_id, qa_pairs)
+            with transaction(dict_cursor=False) as cur:
+                cur.execute("DELETE FROM qa_pairs WHERE episode_id = %s", (episode_db_id,))
+                insert_qa_pairs_batch(episode_db_id, qa_pairs, cur=cur)
             
             logger.info(f"Extracted {len(qa_pairs)} Q&A pairs for episode {episode_db_id}")
         else:
